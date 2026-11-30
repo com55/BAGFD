@@ -137,8 +137,13 @@ def init_database(db_path: Path) -> None:
     """)
 
     # Backfill for databases that already hold a catalog but predate this
-    # table. INSERT OR IGNORE keeps any existing revision untouched.
-    for table_name in sorted(VALID_TABLE_NAMES):
+    # table. Only tables without a revision are read and hashed: this runs on
+    # every client construction. INSERT OR IGNORE keeps any revision another
+    # process stored in the meantime.
+    have_revision = {
+        row[0] for row in cursor.execute("SELECT table_name FROM catalog_revision")
+    }
+    for table_name in sorted(VALID_TABLE_NAMES - have_revision):
         rows = cursor.execute(
             f"SELECT path, url, hash_type, hash_value, size, bundle_files "
             f"FROM {table_name}"

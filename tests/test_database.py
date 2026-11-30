@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from bagfd import database as bagfd_database
 from bagfd.database import (
     clear_defer,
     clear_platform_db,
@@ -476,3 +477,37 @@ class TestCatalogRevision:
         conn.close()
         init_database(db)
         assert get_revision(db, "global-android")[0] == expected
+
+    def test_init_does_not_rehash_catalogs_that_have_a_revision(self, tmp_path, monkeypatch):
+        db = tmp_path / "r.db"
+        init_database(db)
+        save_game_files(db, "global_android", [ROW_A])
+
+        def fail(rows):
+            raise AssertionError("catalog was hashed again")
+
+        monkeypatch.setattr("bagfd.database._catalog_hash", fail)
+        init_database(db)
+
+    def test_init_backfills_only_the_table_missing_a_revision(self, tmp_path, monkeypatch):
+        db = tmp_path / "r.db"
+        init_database(db)
+        save_game_files(db, "global_android", [ROW_A])
+        save_game_files(db, "global_ios", [ROW_B])
+        expected = get_revision(db, "global-ios")[0]
+        conn = sqlite3.connect(db)
+        conn.execute("DELETE FROM catalog_revision WHERE table_name = 'global_ios'")
+        conn.commit()
+        conn.close()
+
+        real = bagfd_database._catalog_hash
+        hashed = []
+
+        def spy(rows):
+            hashed.append(len(rows))
+            return real(rows)
+
+        monkeypatch.setattr("bagfd.database._catalog_hash", spy)
+        init_database(db)
+        assert hashed == [1]
+        assert get_revision(db, "global-ios")[0] == expected
