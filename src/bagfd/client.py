@@ -29,7 +29,6 @@ interchangeable.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import shutil
@@ -47,6 +46,7 @@ import requests
 from .database import (
     clear_cache_for_platform,
     clear_platform_db,
+    get_file_hashes,
     get_game_files,
     get_game_files_by_path,
     get_revision,
@@ -755,8 +755,7 @@ class BlueArchiveGameFilesDownloader:
         Args:
             table_name: Catalog table to read.
         """
-        rows = get_game_files(self.db_path, table_name)
-        return {path: (hash_type, hash_value) for path, _url, hash_type, hash_value, _size, _bf in rows}
+        return get_file_hashes(self.db_path, table_name)
 
     def _prune_stale_cache(self, platform: str, cache_dir: Path | None = None) -> None:
         """Prune caches after a catalog change, keeping files still valid.
@@ -803,8 +802,7 @@ class BlueArchiveGameFilesDownloader:
                 if f.matches(row[0].split('/')[-1]):
                     result.append(self._global_record(platform, row))
         else:
-            for pack_name, url, hash_type, hash_value, pack_size, bundle_files_json in rows:
-                bundle_files = json.loads(bundle_files_json) if bundle_files_json else []
+            for pack_name, url, hash_type, hash_value, pack_size, bundle_files in rows:
                 matched = [bf for bf in bundle_files if f.matches(bf)]
                 if not matched:
                     continue

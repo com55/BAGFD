@@ -7,6 +7,7 @@ cached catalog, park a defer window, and return "no new version" instead of
 raising.
 """
 import json
+import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,7 @@ import pytest
 from bagfd.database import (
     get_cached_japan_api_url,
     get_game_files,
+    get_revision,
     get_stored_version,
     init_database,
     save_game_files,
@@ -30,7 +32,7 @@ from bagfd.models import ResourceUnavailableError
 def _read_defer(db, platform):
     import sqlite3
     conn = sqlite3.connect(db)
-    row = conn.execute("SELECT defer_until FROM versions WHERE platform = ?", (platform,)).fetchone()
+    row = conn.execute("SELECT defer_until FROM target_versions WHERE platform = ?", (platform,)).fetchone()
     conn.close()
     return row[0] if row else None
 
@@ -38,7 +40,7 @@ def _read_defer(db, platform):
 def _read_last_check(db, platform):
     import sqlite3
     conn = sqlite3.connect(db)
-    row = conn.execute("SELECT last_check FROM versions WHERE platform = ?", (platform,)).fetchone()
+    row = conn.execute("SELECT last_check FROM target_versions WHERE platform = ?", (platform,)).fetchone()
     conn.close()
     return row[0] if row else None
 
@@ -46,7 +48,7 @@ def _read_last_check(db, platform):
 def _read_last_update(db, platform):
     import sqlite3
     conn = sqlite3.connect(db)
-    row = conn.execute("SELECT last_update FROM versions WHERE platform = ?", (platform,)).fetchone()
+    row = conn.execute("SELECT last_update FROM target_versions WHERE platform = ?", (platform,)).fetchone()
     conn.close()
     return row[0] if row else None
 
@@ -55,7 +57,7 @@ def _set_last_check(db, platform, when: datetime):
     import sqlite3
     conn = sqlite3.connect(db)
     conn.execute(
-        "UPDATE versions SET last_check = ? WHERE platform = ?",
+        "UPDATE target_versions SET last_check = ? WHERE platform = ?",
         (when.isoformat(), platform),
     )
     conn.commit()
@@ -66,7 +68,7 @@ def _set_last_update(db, platform, when: datetime):
     import sqlite3
     conn = sqlite3.connect(db)
     conn.execute(
-        "UPDATE versions SET last_update = ? WHERE platform = ?",
+        "UPDATE target_versions SET last_update = ? WHERE platform = ?",
         (when.isoformat(), platform),
     )
     conn.commit()
@@ -171,10 +173,10 @@ class TestJapanApiUrlCacheAndHotfix:
         set_cached_japan_api_url(db, "1.70.436321", "https://fake/api")
 
         save_game_files(db, "japan_android", [
-            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, "[]"),
+            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, []),
         ])
         save_game_files(db, "japan_windows", [
-            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 1000, "[]"),
+            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 1000, []),
         ])
 
         version_resp = _ok()
@@ -212,12 +214,11 @@ class TestJapanApiUrlCacheAndHotfix:
         update_version(db, "japan-windows", "1.70.436321", is_new_version=True)
         set_cached_japan_api_url(db, "1.70.436321", "https://fake/api")
 
-        bundle_files_json = json.dumps(["a.bundle", "b.bundle"])
         save_game_files(db, "japan_android", [
-            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, bundle_files_json),
+            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, ["a.bundle", "b.bundle"]),
         ])
         save_game_files(db, "japan_windows", [
-            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 2000, "[]"),
+            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 2000, []),
         ])
 
         version_resp = _ok()
@@ -320,10 +321,10 @@ class TestJapanUpdateVersionOnlyDuePlatforms:
         windows_last_check_before = _read_last_check(db, "japan-windows")
 
         save_game_files(db, "japan_android", [
-            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, "[]"),
+            ("Android_Pack_0.zip", "http://cdn/Android_PatchPack/Android_Pack_0.zip", "crc32", "111", 1000, []),
         ])
         save_game_files(db, "japan_windows", [
-            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 1000, "[]"),
+            ("Windows_Pack_0.zip", "http://cdn/Windows_PatchPack/Windows_Pack_0.zip", "crc32", "222", 1000, []),
         ])
 
         version_resp = _ok()
@@ -613,12 +614,12 @@ class TestJapanIOSFetcher:
             (
                 "IOS_Pack_0.zip",
                 "https://cdn.example/catalog/iOS_PatchPack/IOS_Pack_0.zip",
-                "crc32", "3000000001", 1000, '["a.bundle", "z.bundle"]',
+                "crc32", "3000000001", 1000, ["a.bundle", "z.bundle"],
             ),
             (
                 "IOS_Update.zip",
                 "https://cdn.example/catalog/iOS_PatchPack/IOS_Update.zip",
-                "crc32", "-42", 40, '["update.bundle"]',
+                "crc32", "-42", 40, ["update.bundle"],
             ),
         ]
         assert get_game_files(db, "japan_android") == []
@@ -660,10 +661,10 @@ class TestJapanIOSFetcher:
         _set_last_check(db, "japan-windows", recent_windows_check)
         windows_check_before = _read_last_check(db, "japan-windows")
         save_game_files(db, "japan_android", [
-            ("Android_old.zip", "https://cdn/Android_old.zip", "crc32", "10", 100, "[]"),
+            ("Android_old.zip", "https://cdn/Android_old.zip", "crc32", "10", 100, []),
         ])
         save_game_files(db, "japan_ios", [
-            ("IOS_old.zip", "https://cdn/IOS_old.zip", "crc32", "20", 200, "[]"),
+            ("IOS_old.zip", "https://cdn/IOS_old.zip", "crc32", "20", 200, []),
         ])
 
         addressable = _json_response({"ConnectionGroups": [{
@@ -726,7 +727,7 @@ class TestJapanIOSFetcher:
         set_cached_japan_api_url(db, version, "https://fake/api")
         update_version(db, "japan-ios", version, is_new_version=True)
         old_rows = [
-            ("IOS_old.zip", "https://cdn/IOS_old.zip", "crc32", "-7", 7, "[]"),
+            ("IOS_old.zip", "https://cdn/IOS_old.zip", "crc32", "-7", 7, []),
         ]
         save_game_files(db, "japan_ios", old_rows)
         last_check_before = _read_last_check(db, "japan-ios")
@@ -886,3 +887,245 @@ class TestJapanIOSFetcher:
         assert _read_defer(db, "japan-android") is not None
         assert (_read_last_check(db, "japan-ios"), _read_defer(db, "japan-ios")) == before["japan-ios"]
         assert (_read_last_check(db, "japan-windows"), _read_defer(db, "japan-windows")) == before["japan-windows"]
+
+
+_GLOBAL_ANDROID_CATALOG_URL = "https://cdn.example/android/revision.json"
+
+
+def _global_android_session(manifest: dict) -> MagicMock:
+    """Fake Global Android session: store version, manifest pointer, manifest."""
+    session = MagicMock()
+    session.get.side_effect = lambda url, *args, **kwargs: {
+        "https://apptopia.com/google-play/app/com.nexon.bluearchive/about": _ok(
+            text="Blue Archive 1.90.123456"
+        ),
+        _GLOBAL_ANDROID_CATALOG_URL: _json_response(manifest),
+    }[url]
+    session.post.return_value = _json_response({"patch": {"resource_path": _GLOBAL_ANDROID_CATALOG_URL}})
+    return session
+
+
+def _global_android_manifest(*resource_paths: str) -> dict:
+    return {"resources": [
+        {"resource_path": path, "resource_size": 7, "resource_hash": "md5-1"}
+        for path in resource_paths
+    ]}
+
+
+def _japan_ios_session(bundle_catalog: dict) -> MagicMock:
+    """Fake Japan session: addressables root, then an iOS pack catalog."""
+    addressable = _json_response({"ConnectionGroups": [{
+        "OverrideConnectionGroups": [{}, {
+            "AddressablesCatalogUrlRoot": "https://cdn.example/catalog",
+        }],
+    }]})
+    session = MagicMock()
+    session.get.side_effect = lambda url, *args, **kwargs: {
+        "https://fake/api": addressable,
+        "https://cdn.example/catalog/iOS_PatchPack/BundlePackingInfo.json": _json_response(bundle_catalog),
+    }[url]
+    return session
+
+
+class TestNulInCatalogIsMalformed:
+    """A NUL in catalog text is refused as malformed (SQLite truncates it)."""
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_global_resource_path_with_nul(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        old_rows = [
+            ("GameData/Android/old.bundle", "https://cdn.example/old.bundle", "md5", "old", 5, None),
+        ]
+        old_version = "1.89.111111"
+        old_revision = None
+        if has_cached:
+            update_version(db, "global-android", old_version, is_new_version=True)
+            save_game_files(db, "global_android", old_rows)
+            old_revision = get_revision(db, "global-android")
+        session = _global_android_session(
+            # The NUL is in a directory component, so only the resource-path
+            # guard can catch it (the filename guard sees "bad.bundle").
+            _global_android_manifest("GameData/Android/Bad\x00Dir/bad.bundle")
+        )
+
+        if has_cached:
+            changed = fetch_global_android(session, db, force=True)
+
+            assert changed is False
+            assert get_game_files(db, "global_android") == old_rows
+            assert get_revision(db, "global-android") == old_revision
+            assert get_stored_version(db, "global-android") == old_version
+            assert _read_defer(db, "global-android") is not None
+        else:
+            with pytest.raises(ResourceUnavailableError):
+                fetch_global_android(session, db, force=True)
+
+            assert get_game_files(db, "global_android") == []
+            assert get_revision(db, "global-android") is None
+            assert get_stored_version(db, "global-android") is None
+            assert _read_defer(db, "global-android") is None
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_japan_pack_name_with_nul(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        version = "1.72.436321"
+        old_rows = [
+            ("IOS_old.zip", "https://cdn.example/catalog/iOS_PatchPack/IOS_old.zip", "crc32", "-7", 7, []),
+        ]
+        old_revision = None
+        if has_cached:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+            update_version(db, "japan-ios", version, is_new_version=True)
+            save_game_files(db, "japan_ios", old_rows)
+            old_revision = get_revision(db, "japan-ios")
+        else:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+        session = _japan_ios_session({"FullPatchPacks": [{
+            "PackName": "IOS_bad\x00.zip", "Crc": 4, "PackSize": 5,
+            "BundleFiles": [{"Name": "a.bundle"}],
+        }], "UpdatePacks": []})
+
+        with patch(
+            "bagfd.yostar.get_yostar_base_config",
+            return_value={"game_latest_version": version},
+        ):
+            if has_cached:
+                changed = fetch_japan_servers(
+                    session, db, check_interval=timedelta(seconds=-1),
+                    requested_targets=["japan-ios"],
+                )
+
+                assert changed == {"japan-ios": False}
+                assert get_game_files(db, "japan_ios") == old_rows
+                assert get_revision(db, "japan-ios") == old_revision
+                assert get_stored_version(db, "japan-ios") == version
+                assert _read_defer(db, "japan-ios") is not None
+            else:
+                with pytest.raises(ResourceUnavailableError):
+                    fetch_japan_servers(
+                        session, db, check_interval=timedelta(seconds=-1),
+                        requested_targets=["japan-ios"],
+                    )
+
+                assert get_game_files(db, "japan_ios") == []
+                assert get_revision(db, "japan-ios") is None
+                assert get_stored_version(db, "japan-ios") is None
+                assert _read_defer(db, "japan-ios") is None
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_japan_bundle_member_name_with_nul(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        version = "1.72.436321"
+        old_rows = [
+            ("IOS_old.zip", "https://cdn.example/catalog/iOS_PatchPack/IOS_old.zip", "crc32", "-7", 7, []),
+        ]
+        old_revision = None
+        if has_cached:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+            update_version(db, "japan-ios", version, is_new_version=True)
+            save_game_files(db, "japan_ios", old_rows)
+            old_revision = get_revision(db, "japan-ios")
+        else:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+        session = _japan_ios_session({"FullPatchPacks": [{
+            "PackName": "IOS_bad.zip", "Crc": 4, "PackSize": 5,
+            "BundleFiles": [{"Name": "member\x00.bundle"}],
+        }], "UpdatePacks": []})
+
+        with patch(
+            "bagfd.yostar.get_yostar_base_config",
+            return_value={"game_latest_version": version},
+        ):
+            if has_cached:
+                changed = fetch_japan_servers(
+                    session, db, check_interval=timedelta(seconds=-1),
+                    requested_targets=["japan-ios"],
+                )
+
+                assert changed == {"japan-ios": False}
+                assert get_game_files(db, "japan_ios") == old_rows
+                assert get_revision(db, "japan-ios") == old_revision
+                assert get_stored_version(db, "japan-ios") == version
+                assert _read_defer(db, "japan-ios") is not None
+            else:
+                with pytest.raises(ResourceUnavailableError):
+                    fetch_japan_servers(
+                        session, db, check_interval=timedelta(seconds=-1),
+                        requested_targets=["japan-ios"],
+                    )
+
+                assert get_game_files(db, "japan_ios") == []
+                assert get_revision(db, "japan-ios") is None
+                assert get_stored_version(db, "japan-ios") is None
+                assert _read_defer(db, "japan-ios") is None
+
+
+class TestOldReleaseDatabase:
+    def test_old_database_after_init_raises_on_failed_fetch(self, tmp_path):
+        """A rebuilt old database must not look like a valid empty catalog."""
+        import sqlite3
+
+        db = tmp_path / "catalog.db"
+        # The pre-normalization release wrote `versions` plus one table per
+        # platform (sixth column: bundle files as a JSON string). Seed it with
+        # raw SQL — save_game_files only understands the new schema.
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE versions (platform TEXT PRIMARY KEY, version TEXT NOT NULL, "
+            "last_check TIMESTAMP NOT NULL, last_update TIMESTAMP NOT NULL, "
+            "defer_until TIMESTAMP)"
+        )
+        conn.execute(
+            "CREATE TABLE global_android (path TEXT PRIMARY KEY, url TEXT NOT NULL, "
+            "hash_type TEXT NOT NULL, hash_value TEXT NOT NULL, size INTEGER NOT NULL, "
+            "bundle_files TEXT)"
+        )
+        recent = datetime.now().isoformat()
+        conn.execute(
+            "INSERT INTO versions VALUES ('global-android', '1.89.111111', ?, ?, NULL)",
+            (recent, recent),
+        )
+        conn.execute(
+            "INSERT INTO global_android VALUES "
+            "('GameData/Android/old.bundle', 'https://cdn.example/old.bundle', 'md5', 'old', 5, NULL)"
+        )
+        conn.commit()
+        conn.close()
+
+        init_database(db)
+
+        session = MagicMock()
+        session.get.return_value = _ok(text="Blue Archive 1.90.123456")
+        session.post.return_value = _ok(json_exc=json.JSONDecodeError("Expecting value", "", 0))
+
+        # last_check is recent, so force is needed to reach the catalog fetch.
+        with pytest.raises(ResourceUnavailableError):
+            fetch_global_android(session, db, force=True)
+
+        assert get_game_files(db, "global_android") == []
+        assert get_stored_version(db, "global-android") is None
+        assert get_revision(db, "global-android") is None
+
+
+class TestUnchangedCatalogRevision:
+    def test_unchanged_catalog_keeps_revision_changed_at(self, tmp_path):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        manifest = _global_android_manifest("GameData/Android/aa.bundle")
+        session = _global_android_session(manifest)
+
+        first = fetch_global_android(session, db, force=True)
+        revision_after_first = get_revision(db, "global-android")
+        assert revision_after_first is not None
+
+        # The revision timestamp has microsecond (sometimes coarser) resolution;
+        # make sure a rewrite would be observable.
+        time.sleep(0.01)
+        second = fetch_global_android(session, db, force=True)
+
+        assert (first, second) == (True, False)
+        assert get_revision(db, "global-android") == revision_after_first
+        assert get_stored_version(db, "global-android") == "1.90.123456"

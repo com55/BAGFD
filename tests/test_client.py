@@ -2,7 +2,6 @@
 Unit tests for bagfd.client (BlueArchiveGameFilesDownloader) — no network required.
 """
 import hashlib
-import json
 import sqlite3
 import threading
 import zipfile
@@ -154,13 +153,13 @@ def _seed_japan(db_path, platform: str = "japan-android") -> None:
             "Pack_ch0230.zip",
             "https://jp/Pack_ch0230.zip",
             "crc32", "111", 8192,
-            json.dumps(["ch0230_a.bundle", "ch0230_b.bundle"]),
+            ["ch0230_a.bundle", "ch0230_b.bundle"],
         ),
         (
             "Pack_Image.zip",
             "https://jp/Pack_Image.zip",
             "crc32", "222", 4096,
-            json.dumps(["Image_CueSheet_001.bundle", "Image_CueSheet_002.bundle"]),
+            ["Image_CueSheet_001.bundle", "Image_CueSheet_002.bundle"],
         ),
     ]
     save_game_files(db_path, table, files)
@@ -175,7 +174,7 @@ def _seed_global_ios(db_path, name: str = 'ch0230_ios.bundle') -> None:
 def _seed_japan_ios(db_path, pack_name: str = 'iOS_Pack.zip') -> None:
     save_game_files(db_path, get_table_name('japan-ios'), [
         (pack_name, f'https://jp/{pack_name}', 'crc32', '123', 12,
-         json.dumps(['iOS/ch0230_ios.bundle', 'iOS/other.bundle'])),
+         ['iOS/ch0230_ios.bundle', 'iOS/other.bundle']),
     ])
 
 
@@ -972,7 +971,7 @@ class TestRecordsPathLoadsSelectionOnly:
     def _japan_client(tmp_path, packs):
         c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
         save_game_files(c.db_path, get_table_name("japan-android"), [
-            (name, f"https://jp/{name}", "crc32", "1", size, json.dumps(members))
+            (name, f"https://jp/{name}", "crc32", "1", size, members)
             for name, size, members in packs
         ])
         _seed_versions(c.db_path)
@@ -1012,7 +1011,7 @@ class TestRecordsPathLoadsSelectionOnly:
         c = self._japan_client(tmp_path, [("A.zip", 1, ["one.bundle", "two.bundle"])])
         selected = c.query("*.bundle", "japan-android")
         save_game_files(c.db_path, get_table_name("japan-android"), [
-            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, json.dumps(["two.bundle"])),
+            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, ["two.bundle"]),
         ])
 
         assert self._japan_selected(c, selected, tmp_path, monkeypatch) == {
@@ -1024,7 +1023,7 @@ class TestRecordsPathLoadsSelectionOnly:
         c = self._japan_client(tmp_path, [("A.zip", 1, ["one.bundle"])])
         selected = c.query("one.bundle", "japan-android")
         save_game_files(c.db_path, get_table_name("japan-android"), [
-            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, json.dumps(["new.bundle"])),
+            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, ["new.bundle"]),
         ])
 
         assert c.get_latest_files(selected) == []
@@ -1099,7 +1098,7 @@ class TestClean:
     def test_clean_removes_db_entries(self, client):
         client.clean(platform='global-android')
         conn = sqlite3.connect(client.db_path)
-        rows = conn.execute("SELECT COUNT(*) FROM global_android").fetchone()[0]
+        rows = conn.execute("SELECT COUNT(*) FROM global_android_files").fetchone()[0]
         conn.close()
         assert rows == 0
 
@@ -1122,7 +1121,7 @@ class TestClean:
     def test_clean_japan_leaves_global(self, client):
         client.clean(platform='japan-android')
         conn = sqlite3.connect(client.db_path)
-        rows = conn.execute("SELECT COUNT(*) FROM global_android").fetchone()[0]
+        rows = conn.execute("SELECT COUNT(*) FROM global_android_files").fetchone()[0]
         conn.close()
         assert rows == 3
 
@@ -1430,8 +1429,8 @@ class TestDownloadDelivery:
         c = BlueArchiveGameFilesDownloader(data_dir=tmp_path / "data")
         table = get_table_name("japan-android")
         save_game_files(c.db_path, table, [
-            ("Big.zip",   "https://jp/Big.zip",   "crc32", "1", 9999, json.dumps(["shared.bundle"])),
-            ("Small.zip", "https://jp/Small.zip", "crc32", "2", 10,   json.dumps(["shared.bundle"])),
+            ("Big.zip",   "https://jp/Big.zip",   "crc32", "1", 9999, ["shared.bundle"]),
+            ("Small.zip", "https://jp/Small.zip", "crc32", "2", 10,   ["shared.bundle"]),
         ])
         _seed_versions(c.db_path)
         zdir = c.zip_cache / "japan-android"

@@ -80,7 +80,7 @@ class Env:
         url = "https://jp/" + PACK
         self.server[url] = data
         crc = str(zlib.crc32(data))
-        row = (PACK, url, "crc32", crc, len(data), json.dumps(sorted(members)))
+        row = (PACK, url, "crc32", crc, len(data), sorted(members))
         save_game_files(self.client.db_path, "japan_android", [row])
         self.pack_crc = crc
         return data

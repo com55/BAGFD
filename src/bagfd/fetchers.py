@@ -17,7 +17,7 @@ import requests
 from .crypto import extract_json_from_string, create_key, encrypt_string, decrypt_string
 from .database import (
     should_check_version, get_stored_version, update_version,
-    get_table_name, save_game_files, set_defer, get_game_files,
+    get_table_name, save_game_files, set_defer, catalog_matches_revision,
     get_cached_japan_api_url, set_cached_japan_api_url,
 )
 from .models import ResourceUnavailableError
@@ -26,16 +26,22 @@ from .targets import split_target
 logger = logging.getLogger(__name__)
 
 
-def _row_key(row: tuple) -> tuple:
-    """Normalize a catalog row for equality comparison (case-insensitive hash).
+def _reject_nul(value: str, what: str) -> None:
+    """Reject catalog text SQLite would silently truncate at a NUL."""
+    if "\x00" in value:
+        raise ValueError(f"{what} contains a NUL character")
 
-    `_hash_matches` (used elsewhere for cache verification) already treats
-    hash strings as case-insensitive; the catalog-diff comparison here does
-    the same, so a hash-casing-only change from the upstream API isn't
-    mistaken for real content drift.
+
+def _validate_global_rows(rows: list[tuple]) -> None:
+    """Reject Global catalog rows SQLite's text functions would mishandle.
+
+    SQLite's text functions stop at a NUL, so a name or path holding one could
+    be silently dropped from a query. A malformed catalog is refused as a
+    whole instead.
     """
-    path, url, hash_type, hash_value, size, bundle_files = row
-    return (path, url, hash_type, str(hash_value).lower(), size, bundle_files)
+    for path, _url, _hash_type, _hash_value, _size, _members in rows:
+        _reject_nul(path, f"Global resource path {path!r}")
+        _reject_nul(path.split("/")[-1], "Global filename")
 
 
 def _decrypt_japan_config(encrypted_data: bytes) -> str:
@@ -255,6 +261,7 @@ def _fetch_global_catalog(
 
     if not files_to_save:
         raise ValueError(f"Global {asset_segment} catalog is empty")
+    _validate_global_rows(files_to_save)
     return files_to_save
 
 
@@ -299,10 +306,7 @@ def fetch_global(session: requests.Session, db_path: Path,
 
     is_new_version = version != stored_version
     table_name = get_table_name(target)
-    existing_files = get_game_files(db_path, table_name)
-    catalog_changed = {_row_key(row) for row in existing_files} != {
-        _row_key(row) for row in files_to_save
-    }
+    catalog_changed = not catalog_matches_revision(db_path, table_name, files_to_save)
     if catalog_changed:
         save_game_files(db_path, table_name, files_to_save)
         logger.info("Updated %s", target)
@@ -398,6 +402,7 @@ def _japan_pack_rows(bundle_data, catalog_root: str, patch_pack: str) -> list[tu
         pack_size = pack.get("PackSize")
         if not isinstance(pack_name, str) or not pack_name:
             raise ValueError("Japan pack is missing PackName")
+        _reject_nul(pack_name, "Japan PackName")
         if type(crc) is int:
             crc_text = str(crc)
         elif isinstance(crc, str) and re.fullmatch(r"[+-]?[0-9]+", crc):
@@ -417,6 +422,7 @@ def _japan_pack_rows(bundle_data, catalog_root: str, patch_pack: str) -> list[tu
             member_name = member.get("Name")
             if not isinstance(member_name, str) or not member_name:
                 raise ValueError(f"BundleFiles member has invalid Name in {pack_name}")
+            _reject_nul(member_name, f"BundleFiles member Name in {pack_name}")
             member_names.append(member_name)
 
         files_to_save.append((
@@ -425,7 +431,7 @@ def _japan_pack_rows(bundle_data, catalog_root: str, patch_pack: str) -> list[tu
             "crc32",
             crc_text,
             pack_size,
-            json.dumps(sorted(member_names)),
+            sorted(member_names),
         ))
     return files_to_save
 
@@ -598,10 +604,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
             continue
 
         table_name = get_table_name(target)
-        existing_files = get_game_files(db_path, table_name)
-        catalog_changed = {_row_key(row) for row in existing_files} != {
-            _row_key(row) for row in files_to_save
-        }
+        catalog_changed = not catalog_matches_revision(db_path, table_name, files_to_save)
         is_new_version = current_version != stored_versions[target]
         if catalog_changed:
             save_game_files(db_path, table_name, files_to_save)

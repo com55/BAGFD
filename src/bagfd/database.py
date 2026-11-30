@@ -9,7 +9,7 @@ import logging
 import shutil
 from pathlib import Path
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Optional, Dict, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Dict, Tuple
 
 from .downloader import _hash_matches
 from .zipmeta import META_SUFFIX, load_meta
@@ -26,6 +26,40 @@ VALID_TABLE_NAMES = {
     "japan_ios",
     "japan_windows",
 }
+
+JAPAN_TABLE_NAMES = {"japan_android", "japan_ios", "japan_windows"}
+
+# Tables written by the pre-normalization release. Their presence in an
+# existing database marks it as an old catalog to rebuild — including when a
+# rollback left them behind. Names are spelled out on purpose: a wildcard could
+# catch unrelated tables in the same file.
+LEGACY_TABLES = (
+    "global_android",
+    "global_ios",
+    "japan_android",
+    "japan_ios",
+    "japan_windows",
+    "versions",
+    "catalog_revision",
+)
+
+CATALOG_TABLES = (
+    "global_android_files",
+    "global_ios_files",
+    "japan_android_packs",
+    "japan_android_bundles",
+    "japan_ios_packs",
+    "japan_ios_bundles",
+    "japan_windows_packs",
+    "japan_windows_bundles",
+)
+
+# State tables created alongside the catalog. Dropped with it on a rebuild:
+# `target_versions` would otherwise report "checked recently" for an empty
+# catalog (returning []) and `revisions` would describe rows that no longer
+# exist. `japan_api_cache` is not catalog data and needs a full bootstrap to
+# recreate, so it is kept across a rebuild.
+REBUILD_TABLES = CATALOG_TABLES + ("target_versions", "revisions")
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -44,10 +78,10 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 
 def _validate_table_name(table_name: str) -> None:
     """Validate table name to prevent SQL injection.
-    
+
     Args:
         table_name: Table name to validate.
-        
+
     Raises:
         ValueError: If table name is not in the whitelist.
     """
@@ -55,27 +89,130 @@ def _validate_table_name(table_name: str) -> None:
         raise ValueError(f"Invalid table name: {table_name}")
 
 
+def _existing_tables(cursor: sqlite3.Cursor) -> set[str]:
+    return {
+        row[0]
+        for row in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+
+
+def _needs_rebuild(cursor: sqlite3.Cursor) -> bool:
+    """Whether the schema must be dropped and recreated.
+
+    A database needs a rebuild when it still holds any legacy table (an old
+    release, or a rollback that recreated one) or is missing any catalog table
+    (fresh, or interrupted before it finished). A fully migrated database —
+    every catalog table present, no legacy table — is left untouched.
+    """
+    existing = _existing_tables(cursor)
+    return bool(existing & set(LEGACY_TABLES)) or not set(CATALOG_TABLES) <= existing
+
+
 def init_database(db_path: Path) -> None:
-    """Initialize database and tables.
-    
-    Creates the versions table for storing platform version information,
-    and platform-specific tables for storing game files metadata.
-    
+    """Create or rebuild the catalog schema.
+
+    The catalog is stored normalized (spec §3). A database written by an older
+    release is rebuilt in place from scratch — catalog rows are not migrated —
+    and refetched from the network on first use. ``japan_api_cache`` survives,
+    since it is not catalog data.
+
+    Never asks for a write lock on an up-to-date database: constructing a
+    client in a loop must not wait behind a catalog save.
+
     Args:
         db_path: Path to the SQLite database file.
     """
+    # Read-only pre-check: an up-to-date database is left untouched and no
+    # write lock is ever requested, so a concurrent catalog save can't make
+    # client construction wait out the busy timeout.
+    conn = sqlite3.connect(db_path)
+    try:
+        up_to_date = not _needs_rebuild(conn.cursor())
+    finally:
+        conn.close()
+    if up_to_date:
+        return
+
     # auto_vacuum is baked into the database header at creation, so it must be
     # set before anything else writes the header (incl. switching to WAL) and
-    # before any table exists. Use a raw connection here and set it first.
-    conn = sqlite3.connect(db_path)
+    # before any table exists.
+    conn = sqlite3.connect(db_path, timeout=5)
     conn.execute("PRAGMA auto_vacuum=FULL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
-    cursor = conn.cursor()
+    try:
+        # Serialize with other processes opening the same old database, then
+        # re-check inside the lock: the first of them may have rebuilt it.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if _needs_rebuild(conn.cursor()):
+                _rebuild_schema(conn.cursor())
+                conn.commit()
+            else:
+                conn.rollback()
+        except BaseException:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
-    # Table: versions
+
+def _rebuild_schema(cursor: sqlite3.Cursor) -> None:
+    """Drop old/new catalog tables and create the normalized schema.
+
+    Drops the new tables too, not only the legacy ones: after a rollback the
+    old release may have pruned the cache against a catalog the stale new rows
+    no longer describe, so they can't be trusted either. Everything runs in the
+    caller's transaction.
+    """
+    # The legacy names first, then the new ones (a rollback can leave both).
+    for table_name in LEGACY_TABLES + REBUILD_TABLES:
+        cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+
+    for table_name in sorted(VALID_TABLE_NAMES):
+        if table_name in JAPAN_TABLE_NAMES:
+            cursor.execute(f"""
+                CREATE TABLE {table_name}_packs (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT UNIQUE NOT NULL,
+                    url TEXT NOT NULL,
+                    hash_type TEXT NOT NULL,
+                    hash_value TEXT NOT NULL,
+                    size INTEGER NOT NULL
+                )
+            """)
+            cursor.execute(f"""
+                CREATE TABLE {table_name}_bundles (
+                    pack_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_lc TEXT NOT NULL,
+                    PRIMARY KEY (pack_id, position)
+                )
+            """)
+            cursor.execute(
+                f"CREATE INDEX idx_{table_name}_bundles_filename_lc "
+                f"ON {table_name}_bundles (filename_lc)"
+            )
+        else:
+            cursor.execute(f"""
+                CREATE TABLE {table_name}_files (
+                    path TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    hash_type TEXT NOT NULL,
+                    hash_value TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    filename TEXT NOT NULL,
+                    filename_lc TEXT NOT NULL
+                )
+            """)
+            cursor.execute(
+                f"CREATE INDEX idx_{table_name}_files_filename_lc "
+                f"ON {table_name}_files (filename_lc)"
+            )
+
     cursor.execute("""
-        CREATE TABLE IF NOT EXISTS versions (
+        CREATE TABLE target_versions (
             platform TEXT PRIMARY KEY,
             version TEXT NOT NULL,
             last_check TIMESTAMP NOT NULL,
@@ -83,40 +220,14 @@ def init_database(db_path: Path) -> None:
             defer_until TIMESTAMP
         )
     """)
-
-    # Migration: add defer_until to databases created before it existed.
-    # CREATE TABLE IF NOT EXISTS won't add a column to a pre-existing table,
-    # so ALTER it in. Idempotent — the OperationalError fires once the column
-    # is already present (fresh DBs created by the statement above).
-    try:
-        cursor.execute("ALTER TABLE versions ADD COLUMN defer_until TIMESTAMP")
-    except sqlite3.OperationalError:
-        pass
-
-    # Create separate tables for each platform. `path` is the primary key — no
-    # surrogate id / AUTOINCREMENT, so nothing climbs across catalog refreshes.
-    for table_name in [
-        "global_android",
-        "global_ios",
-        "japan_android",
-        "japan_ios",
-        "japan_windows",
-    ]:
-        cursor.execute(f"""
-            CREATE TABLE IF NOT EXISTS {table_name} (
-                path TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                hash_type TEXT NOT NULL,
-                hash_value TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                bundle_files TEXT
-            )
-        """)
-
-    # Caches the API URL decrypted from the Japan XAPK, keyed to the app
-    # version it was extracted from — lets a same-version recheck skip
-    # re-downloading the (large) XAPK while still hitting the live API each
-    # time to pick up hotfix bundles pushed without a version bump.
+    cursor.execute("""
+        CREATE TABLE revisions (
+            table_name TEXT PRIMARY KEY,
+            hash TEXT NOT NULL,
+            changed_at TIMESTAMP NOT NULL
+        )
+    """)
+    # Not catalog data: dropping it would force a full Japan bootstrap.
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS japan_api_cache (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -125,61 +236,111 @@ def init_database(db_path: Path) -> None:
         )
     """)
 
-    # Content fingerprint of each platform's catalog, so a client can tell
-    # "did it change since I last looked" by comparing `hash` alone.
-    # Kept apart from `versions` (rewritten by INSERT OR REPLACE) and written
-    # in the same transaction as the catalog itself (see save_game_files).
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS catalog_revision (
-            table_name TEXT PRIMARY KEY,
-            hash TEXT NOT NULL,
-            changed_at TIMESTAMP NOT NULL
-        )
-    """)
 
-    # Backfill for databases that already hold a catalog but predate this
-    # table. Only tables without a revision are read and hashed: this runs on
-    # every client construction. INSERT OR IGNORE keeps any revision another
-    # process stored in the meantime.
-    have_revision = {
-        row[0] for row in cursor.execute("SELECT table_name FROM catalog_revision")
-    }
-    for table_name in sorted(VALID_TABLE_NAMES - have_revision):
-        rows = cursor.execute(
-            f"SELECT path, url, hash_type, hash_value, size, bundle_files "
-            f"FROM {table_name}"
-        ).fetchall()
-        if rows:
-            cursor.execute(
-                "INSERT OR IGNORE INTO catalog_revision (table_name, hash, changed_at) "
-                "VALUES (?, ?, ?)",
-                (table_name, _catalog_hash(rows), datetime.now().isoformat()),
-            )
+def _catalog_hash(rows: Iterable[tuple]) -> str:
+    """Catalog revision hash (spec §5), fed to sha256 line by line.
 
-    conn.commit()
-    conn.close()
+    ``rows`` must already be ordered by ``path`` (code-point order). Each row is
+    one JSON array line ``[path, url, hash_type, hash_value_lower, size]``; a
+    Japan row's bundle names follow, one JSON string line each in stored order.
+    Row lines start with ``[``, name lines with ``"`` — no ambiguity.
 
+    Lines are hashed as they are produced, so neither the whole catalog nor its
+    text is ever held in memory at once.
 
-def _catalog_hash(files: list) -> str:
-    """Order-independent sha256 of catalog rows.
-
-    Matches the catalog-diff comparison in fetchers (`_row_key`): the file
-    hash is lowercased, so a casing-only upstream change is not a change.
+    The payload must be identical whether built from the fetcher's rows or read
+    back from the table (`stored_catalog_hash`).
     """
-    normalized = sorted(
-        (path, url, hash_type, str(hash_value).lower(), size, bundle_files)
-        for path, url, hash_type, hash_value, size, bundle_files in files
-    )
-    payload = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256()
+    for path, url, hash_type, hash_value, size, bundle_files in rows:
+        digest.update(
+            json.dumps(
+                [path, url, hash_type, str(hash_value).lower(), size],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        digest.update(b"\n")
+        for name in bundle_files or ():
+            digest.update(json.dumps(name).encode("utf-8"))
+            digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _stored_catalog_rows(
+    cursor: sqlite3.Cursor, table_name: str
+) -> Iterable[tuple]:
+    """Stream ``(path, url, hash_type, hash_value, size, names)`` from a table.
+
+    A Global table has no members, so its sixth field is None. Rows arrive in
+    path order and each Japan pack's names in ``position`` order; the cursor
+    stays open, so the catalog is never materialized as a list.
+    """
+    if table_name in JAPAN_TABLE_NAMES:
+        packs = cursor.execute(
+            f"SELECT id, path, url, hash_type, hash_value, size "
+            f"FROM {table_name}_packs ORDER BY path"
+        )
+        # A separate cursor: the pack query above is still being iterated.
+        bundle_cursor = cursor.connection.cursor()
+        bundle_sql = (
+            f"SELECT filename FROM {table_name}_bundles WHERE pack_id = ? "
+            f"ORDER BY position"
+        )
+        for pack_id, path, url, hash_type, hash_value, size in packs:
+            names = [row[0] for row in bundle_cursor.execute(bundle_sql, (pack_id,))]
+            yield path, url, hash_type, hash_value, size, names
+    else:
+        yield from cursor.execute(
+            f"SELECT path, url, hash_type, hash_value, size, NULL "
+            f"FROM {table_name}_files ORDER BY path"
+        )
+
+
+def stored_catalog_hash(db_path: Path, table_name: str) -> str:
+    """Revision hash of the catalog currently stored in ``table_name``.
+
+    Computed by streaming the table, so it equals `_catalog_hash` of the rows
+    passed to `save_game_files`. An empty table hashes the empty payload.
+
+    Raises:
+        ValueError: If table name is invalid.
+    """
+    _validate_table_name(table_name)
+    conn = _connect(db_path)
+    try:
+        return _catalog_hash(_stored_catalog_rows(conn.cursor(), table_name))
+    finally:
+        conn.close()
+
+
+def catalog_matches_revision(db_path: Path, table_name: str, files: list) -> bool:
+    """Whether ``files`` is exactly what the stored catalog revision describes.
+
+    Lets a fetcher detect an unchanged catalog by hashing the freshly fetched
+    rows, instead of loading and comparing the whole stored catalog.
+
+    Raises:
+        ValueError: If table name is invalid.
+    """
+    _validate_table_name(table_name)
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT hash FROM revisions WHERE table_name = ?", (table_name,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return False
+    return row[0] == _catalog_hash(sorted(files, key=lambda entry: entry[0]))
 
 
 def get_table_name(platform: str) -> str:
     """Get table name for platform.
-    
+
     Args:
         platform: Composite platform identifier.
-        
+
     Returns:
         Database table name for the platform.
     """
@@ -193,28 +354,28 @@ def get_table_name(platform: str) -> str:
     return table_map.get(platform, "")
 
 
-def should_check_version(db_path: Path, platform: str, force: bool = False, 
+def should_check_version(db_path: Path, platform: str, force: bool = False,
                         check_interval: timedelta = timedelta(hours=4)) -> bool:
     """Check if version check is needed.
-    
+
     Determines whether to fetch a new version based on the last check time
     and the specified check interval.
-    
+
     Args:
         db_path: Path to the SQLite database.
         platform: Platform identifier.
         force: Force version check regardless of interval.
         check_interval: Minimum time between checks.
-        
+
     Returns:
         True if version should be checked, False otherwise.
     """
     if force:
         return True
-    
+
     conn = _connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT last_check, defer_until FROM versions WHERE platform = ?", (platform,))
+    cursor.execute("SELECT last_check, defer_until FROM target_versions WHERE platform = ?", (platform,))
     result = cursor.fetchone()
     conn.close()
 
@@ -233,17 +394,17 @@ def should_check_version(db_path: Path, platform: str, force: bool = False,
 
 def get_stored_version(db_path: Path, platform: str) -> Optional[str]:
     """Get stored version from database.
-    
+
     Args:
         db_path: Path to the SQLite database.
         platform: Platform identifier.
-        
+
     Returns:
         Stored version string, or None if not found.
     """
     conn = _connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT version FROM versions WHERE platform = ?", (platform,))
+    cursor.execute("SELECT version FROM target_versions WHERE platform = ?", (platform,))
     result = cursor.fetchone()
     conn.close()
     return result[0] if result else None
@@ -251,7 +412,7 @@ def get_stored_version(db_path: Path, platform: str) -> Optional[str]:
 
 def update_version(db_path: Path, platform: str, version: str, is_new_version: bool = False) -> None:
     """Update version in database.
-    
+
     Args:
         db_path: Path to the SQLite database.
         platform: Platform identifier.
@@ -268,15 +429,15 @@ def update_version(db_path: Path, platform: str, version: str, is_new_version: b
     # defer window. Keep defer_until out of the column list to preserve that.
     if is_new_version:
         cursor.execute("""
-            INSERT OR REPLACE INTO versions (platform, version, last_check, last_update)
+            INSERT OR REPLACE INTO target_versions (platform, version, last_check, last_update)
             VALUES (?, ?, ?, ?)
         """, (platform, version, now, now))
     else:
         cursor.execute("""
-            INSERT OR REPLACE INTO versions (platform, version, last_check, last_update)
-            VALUES (?, ?, ?, COALESCE((SELECT last_update FROM versions WHERE platform = ?), ?))
+            INSERT OR REPLACE INTO target_versions (platform, version, last_check, last_update)
+            VALUES (?, ?, ?, COALESCE((SELECT last_update FROM target_versions WHERE platform = ?), ?))
         """, (platform, version, now, platform, now))
-    
+
     conn.commit()
     conn.close()
 
@@ -332,7 +493,7 @@ def set_defer(db_path: Path, platform: str, until: datetime) -> None:
     conn = _connect(db_path)
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE versions SET defer_until = ? WHERE platform = ?",
+        "UPDATE target_versions SET defer_until = ? WHERE platform = ?",
         (until.isoformat(), platform),
     )
     conn.commit()
@@ -349,7 +510,7 @@ def clear_defer(db_path: Path, platform: str) -> None:
     conn = _connect(db_path)
     cursor = conn.cursor()
     cursor.execute(
-        "UPDATE versions SET defer_until = NULL WHERE platform = ?",
+        "UPDATE target_versions SET defer_until = NULL WHERE platform = ?",
         (platform,),
     )
     conn.commit()
@@ -483,50 +644,87 @@ def _delete_cache_entry(entry: Path) -> None:
 
 
 def save_game_files(db_path: Path, table_name: str, files: list) -> None:
-    """Save game files to database.
-    
-    Replaces all existing files in the table with the provided list.
-    
+    """Replace a platform's catalog and its revision in one transaction.
+
     Args:
         db_path: Path to the SQLite database.
-        table_name: Target table name.
-        files: List of file entries (tuples of (path, url, hash_type, hash_value, size, bundle_files)).
-        
+        table_name: Logical catalog table (``global_android``, ``japan_windows``, …).
+        files: ``(path, url, hash_type, hash_value, size, bundle_files)`` tuples.
+            ``bundle_files`` is the pack's member names as ``list[str]`` for
+            Japan and ``None`` for Global.
+
     Raises:
         ValueError: If table name is invalid.
     """
     _validate_table_name(table_name)
-    new_hash = _catalog_hash(files)
     conn = _connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute(f"DELETE FROM {table_name}")
-    
-    for path, url, hash_type, hash_value, size, bundle_files in files:
-        cursor.execute(f"""
-            INSERT INTO {table_name} (path, url, hash_type, hash_value, size, bundle_files)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (path, url, hash_type, hash_value, size, bundle_files))
+    try:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            _write_catalog(cursor, table_name, files)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+    finally:
+        conn.close()
 
-    # Same transaction as the rows above: catalog and revision never disagree.
-    # changed_at only moves when the content fingerprint actually changes.
-    cursor.execute(
-        "SELECT hash FROM catalog_revision WHERE table_name = ?", (table_name,)
-    )
-    row = cursor.fetchone()
-    if row is None or row[0] != new_hash:
-        cursor.execute(
-            "INSERT OR REPLACE INTO catalog_revision (table_name, hash, changed_at) "
-            "VALUES (?, ?, ?)",
-            (table_name, new_hash, datetime.now().isoformat()),
+
+def _write_catalog(cursor: sqlite3.Cursor, table_name: str, files: list) -> None:
+    """Replace the catalog rows and revision within the caller's transaction."""
+    new_hash = _catalog_hash(sorted(files, key=lambda entry: entry[0]))
+    # `changed_at` only moves when the content fingerprint actually changes.
+    # An unchanged catalog writes no rows at all (spec: no rewrite, no prune).
+    row = cursor.execute(
+        "SELECT hash, changed_at FROM revisions WHERE table_name = ?", (table_name,)
+    ).fetchone()
+    if row is not None and row[0] == new_hash:
+        return
+
+    if table_name in JAPAN_TABLE_NAMES:
+        cursor.execute(f"DELETE FROM {table_name}_bundles")
+        cursor.execute(f"DELETE FROM {table_name}_packs")
+        for path, url, hash_type, hash_value, size, bundle_files in files:
+            cursor.execute(
+                f"INSERT INTO {table_name}_packs "
+                "(path, url, hash_type, hash_value, size) VALUES (?, ?, ?, ?, ?)",
+                (path, url, hash_type, hash_value, size),
+            )
+            pack_id = cursor.lastrowid
+            cursor.executemany(
+                f"INSERT INTO {table_name}_bundles "
+                "(pack_id, position, filename, filename_lc) VALUES (?, ?, ?, ?)",
+                [
+                    (pack_id, position, name, name.lower())
+                    for position, name in enumerate(bundle_files or ())
+                ],
+            )
+    else:
+        cursor.execute(f"DELETE FROM {table_name}_files")
+        cursor.executemany(
+            f"INSERT INTO {table_name}_files "
+            "(path, url, hash_type, hash_value, size, filename, filename_lc) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    path, url, hash_type, hash_value, size,
+                    path.split("/")[-1], path.split("/")[-1].lower(),
+                )
+                for path, url, hash_type, hash_value, size, _members in files
+            ],
         )
-    
-    conn.commit()
-    conn.close()
+
+    cursor.execute(
+        "INSERT OR REPLACE INTO revisions (table_name, hash, changed_at) "
+        "VALUES (?, ?, ?)",
+        (table_name, new_hash, datetime.now().isoformat()),
+    )
 
 
 def clear_platform_db(db_path: Path, platform: str) -> None:
-    """Clear all DB entries for a platform (table rows + version record).
-    
+    """Clear all DB entries for a platform (catalog rows + version record).
+
     Raises:
         ValueError: If table name lookup fails.
     """
@@ -536,9 +734,13 @@ def clear_platform_db(db_path: Path, platform: str) -> None:
     _validate_table_name(table_name)
     conn = _connect(db_path)
     cursor = conn.cursor()
-    cursor.execute(f"DELETE FROM {table_name}")
-    cursor.execute("DELETE FROM versions WHERE platform = ?", (platform,))
-    cursor.execute("DELETE FROM catalog_revision WHERE table_name = ?", (table_name,))
+    if table_name in JAPAN_TABLE_NAMES:
+        cursor.execute(f"DELETE FROM {table_name}_bundles")
+        cursor.execute(f"DELETE FROM {table_name}_packs")
+    else:
+        cursor.execute(f"DELETE FROM {table_name}_files")
+    cursor.execute("DELETE FROM target_versions WHERE platform = ?", (platform,))
+    cursor.execute("DELETE FROM revisions WHERE table_name = ?", (table_name,))
     conn.commit()
     conn.close()
     logger.info(f"DB cleared: {platform}")
@@ -546,24 +748,27 @@ def clear_platform_db(db_path: Path, platform: str) -> None:
 
 def get_game_files(db_path: Path, table_name: str) -> list:
     """Get all game files from database.
-    
+
+    Internal reader kept for tests: returns rows shaped like `save_game_files`
+    input (Global's sixth field is None, Japan's is a ``list[str]``). The real
+    query paths use SQL instead of loading the whole table.
+
     Args:
         db_path: Path to the SQLite database.
         table_name: Source table name.
-        
+
     Returns:
         List of file entries (tuples of (path, url, hash_type, hash_value, size, bundle_files)).
-        
+
     Raises:
         ValueError: If table name is invalid.
     """
     _validate_table_name(table_name)
     conn = _connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT path, url, hash_type, hash_value, size, bundle_files FROM {table_name}")
-    results = cursor.fetchall()
-    conn.close()
-    return results
+    try:
+        return list(_stored_catalog_rows(conn.cursor(), table_name))
+    finally:
+        conn.close()
 
 
 def get_game_files_by_path(db_path: Path, table_name: str, paths: set[str]) -> list:
@@ -590,12 +795,34 @@ def get_game_files_by_path(db_path: Path, table_name: str, paths: set[str]) -> l
         for start in range(0, len(wanted), 500):
             chunk = wanted[start : start + 500]
             cursor.execute(
-                f"SELECT path, url, hash_type, hash_value, size, bundle_files "
-                f"FROM {table_name} WHERE path IN ({','.join('?' * len(chunk))})",
+                f"SELECT path, url, hash_type, hash_value, size "
+                f"FROM {table_name}_files WHERE path IN ({','.join('?' * len(chunk))})",
                 chunk,
             )
-            results.extend(cursor.fetchall())
+            results.extend(row + (None,) for row in cursor.fetchall())
         return results
+    finally:
+        conn.close()
+
+
+def get_file_hashes(db_path: Path, table_name: str) -> Dict[str, Tuple[str, str]]:
+    """Map catalog-relative path -> (hash_type, hash_value) for cache pruning.
+
+    Reads only the three needed columns; Japan's packs are the tracked files.
+
+    Raises:
+        ValueError: If table name is invalid.
+    """
+    _validate_table_name(table_name)
+    source = f"{table_name}_packs" if table_name in JAPAN_TABLE_NAMES else f"{table_name}_files"
+    conn = _connect(db_path)
+    try:
+        return {
+            path: (hash_type, hash_value)
+            for path, hash_type, hash_value in conn.execute(
+                f"SELECT path, hash_type, hash_value FROM {source}"
+            )
+        }
     finally:
         conn.close()
 
@@ -620,7 +847,7 @@ def get_revision(db_path: Path, platform: str) -> Optional[Tuple[str, datetime]]
     conn = _connect(db_path)
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT hash, changed_at FROM catalog_revision WHERE table_name = ?",
+        "SELECT hash, changed_at FROM revisions WHERE table_name = ?",
         (table_name,),
     )
     row = cursor.fetchone()

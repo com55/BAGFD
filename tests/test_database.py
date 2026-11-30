@@ -1,26 +1,152 @@
 """
 Unit tests for bagfd.database — no network required.
 """
+import hashlib
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import pytest
 
 from bagfd import database as bagfd_database
 from bagfd.database import (
+    catalog_matches_revision,
     clear_defer,
     clear_platform_db,
+    get_file_hashes,
     get_game_files,
     get_revision,
-    get_table_name,
     get_stored_version,
+    get_table_name,
     init_database,
     save_game_files,
     set_defer,
     should_check_version,
+    stored_catalog_hash,
     update_version,
 )
 from bagfd.enums import Platform
+
+TARGETS = (
+    "global-android",
+    "global-ios",
+    "japan-android",
+    "japan-ios",
+    "japan-windows",
+)
+
+# New normalized tables (spec §3) — plus the two state tables and the cache
+# that survives a rebuild.
+NEW_TABLES = {
+    "global_android_files",
+    "global_ios_files",
+    "japan_android_packs",
+    "japan_android_bundles",
+    "japan_ios_packs",
+    "japan_ios_bundles",
+    "japan_windows_packs",
+    "japan_windows_bundles",
+    "target_versions",
+    "revisions",
+    "japan_api_cache",
+}
+
+OLD_CATALOG_TABLES = (
+    "global_android",
+    "global_ios",
+    "japan_android",
+    "japan_ios",
+    "japan_windows",
+)
+OLD_TABLES = OLD_CATALOG_TABLES + ("versions", "catalog_revision")
+
+
+def _table_names(db):
+    conn = sqlite3.connect(db)
+    try:
+        return {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    finally:
+        conn.close()
+
+
+def _row_count(db, table_name):
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _seed_old_schema(db, with_catalog_rows=True):
+    """Create the pre-normalization schema with raw SQL.
+
+    A genuinely old database predates the new tables, so it cannot be built
+    with `save_game_files`.
+    """
+    conn = sqlite3.connect(db)
+    conn.execute("""CREATE TABLE versions (
+        platform TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        last_check TIMESTAMP NOT NULL,
+        last_update TIMESTAMP NOT NULL,
+        defer_until TIMESTAMP
+    )""")
+    for table_name in OLD_CATALOG_TABLES:
+        conn.execute(f"""CREATE TABLE {table_name} (
+            path TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            hash_type TEXT NOT NULL,
+            hash_value TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            bundle_files TEXT
+        )""")
+    conn.execute("""CREATE TABLE catalog_revision (
+        table_name TEXT PRIMARY KEY,
+        hash TEXT NOT NULL,
+        changed_at TIMESTAMP NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE japan_api_cache (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version TEXT NOT NULL,
+        api_url TEXT NOT NULL
+    )""")
+    conn.execute(
+        "INSERT INTO japan_api_cache (id, version, api_url) VALUES (1, ?, ?)",
+        ("1.2.3", "https://api.example"),
+    )
+    if with_catalog_rows:
+        for platform in TARGETS:
+            conn.execute(
+                "INSERT INTO versions "
+                "(platform, version, last_check, last_update, defer_until) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    platform,
+                    f"version-{platform}",
+                    "2024-02-03T04:05:06",
+                    "2024-01-02T03:04:05",
+                    None,
+                ),
+            )
+            conn.execute(
+                f"INSERT INTO {get_table_name(platform)} "
+                "(path, url, hash_type, hash_value, size, bundle_files) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (f"{platform}/a.bundle", "https://cdn/a", "md5", platform, 10, None),
+            )
+            conn.execute(
+                "INSERT INTO catalog_revision (table_name, hash, changed_at) "
+                "VALUES (?, ?, ?)",
+                (get_table_name(platform), "old-hash", "2024-01-02T03:04:05"),
+            )
+    conn.commit()
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -50,25 +176,20 @@ class TestGetTableName:
 # ---------------------------------------------------------------------------
 
 class TestInitDatabase:
-    def test_creates_versions_table(self, tmp_path):
+    def test_creates_target_versions_table(self, tmp_path):
         db = tmp_path / "test.db"
         init_database(db)
-        conn = sqlite3.connect(db)
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        conn.close()
-        assert "versions" in tables
+        assert "target_versions" in _table_names(db)
 
-    def test_creates_platform_tables(self, tmp_path):
+    def test_creates_new_catalog_tables(self, tmp_path):
         db = tmp_path / "test.db"
         init_database(db)
-        conn = sqlite3.connect(db)
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        conn.close()
-        assert "global_android" in tables
-        assert "japan_android" in tables
-        assert "japan_windows" in tables
-        assert "global_ios" in tables
-        assert "japan_ios" in tables
+        assert NEW_TABLES <= _table_names(db)
+
+    def test_does_not_create_old_tables(self, tmp_path):
+        db = tmp_path / "test.db"
+        init_database(db)
+        assert set(OLD_TABLES) & _table_names(db) == set()
 
     def test_idempotent(self, tmp_path):
         db = tmp_path / "test.db"
@@ -85,16 +206,90 @@ class TestDatabasePragmasAndSchema:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 1  # FULL
         conn.close()
 
-    def test_path_is_pk_no_autoincrement(self, tmp_path):
+    def test_global_path_is_pk_no_autoincrement(self, tmp_path):
         db = tmp_path / "catalog.db"
         init_database(db)
         conn = sqlite3.connect(db)
-        cols = {c[1]: c for c in conn.execute("PRAGMA table_info(global_android)").fetchall()}
-        assert "id" not in cols          # surrogate id dropped
+        cols = {
+            c[1]: c
+            for c in conn.execute("PRAGMA table_info(global_android_files)").fetchall()
+        }
+        assert "id" not in cols          # no surrogate id
         assert cols["path"][5] == 1      # path is the primary key
-        seq = conn.execute("SELECT name FROM sqlite_master WHERE name='sqlite_sequence'").fetchall()
+        seq = conn.execute(
+            "SELECT name FROM sqlite_master WHERE name='sqlite_sequence'"
+        ).fetchall()
         conn.close()
         assert seq == []                 # no AUTOINCREMENT → no sqlite_sequence
+
+    def test_japan_packs_and_bundles_columns(self, tmp_path):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        conn = sqlite3.connect(db)
+        pack_cols = {
+            c[1]: c
+            for c in conn.execute("PRAGMA table_info(japan_windows_packs)").fetchall()
+        }
+        bundle_cols = {
+            c[1]: c
+            for c in conn.execute("PRAGMA table_info(japan_windows_bundles)").fetchall()
+        }
+        bundle_pk = conn.execute("PRAGMA table_info(japan_windows_bundles)").fetchall()
+        conn.close()
+
+        assert pack_cols["id"][5] == 1                  # INTEGER PRIMARY KEY
+        assert pack_cols["path"][3] == 1                # UNIQUE
+        assert {"path", "url", "hash_type", "hash_value", "size"} <= set(pack_cols)
+        assert {"pack_id", "position", "filename", "filename_lc"} == set(bundle_cols)
+        assert [row[1] for row in sorted(bundle_pk, key=lambda r: r[5]) if row[5]] == [
+            "pack_id",
+            "position",
+        ]
+
+    def test_each_catalog_table_indexes_lowercase_filename(self, tmp_path):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        conn = sqlite3.connect(db)
+        indexed = {
+            (row[0], row[1] or "")
+            for row in conn.execute(
+                "SELECT tbl_name, sql FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        conn.close()
+        for table_name in (
+            "global_android_files",
+            "global_ios_files",
+            "japan_android_bundles",
+            "japan_ios_bundles",
+            "japan_windows_bundles",
+        ):
+            assert any(
+                tbl == table_name and "filename_lc" in sql for tbl, sql in indexed
+            ), table_name
+
+    def test_ios_tables_have_the_same_schema_as_global(self, tmp_path):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        conn = sqlite3.connect(db)
+        global_schema = conn.execute("PRAGMA table_info(global_android_files)").fetchall()
+        global_ios_schema = conn.execute("PRAGMA table_info(global_ios_files)").fetchall()
+        japan_schema = conn.execute("PRAGMA table_info(japan_android_packs)").fetchall()
+        japan_ios_schema = conn.execute("PRAGMA table_info(japan_ios_packs)").fetchall()
+        conn.close()
+
+        assert global_ios_schema == global_schema
+        assert japan_ios_schema == japan_schema
+
+        for platform in (Platform.GLOBAL_ANDROID, "global-ios", "japan-ios"):
+            table = get_table_name(platform)
+            members = ["iOS/a.bundle"] if platform.startswith("japan") else None
+            save_game_files(db, table, [
+                ("iOS/a.bundle", "https://cdn/a", "md5", "h1", 10, members),
+            ])
+            assert get_game_files(db, table) == [
+                ("iOS/a.bundle", "https://cdn/a", "md5", "h1", 10, members),
+            ]
 
     def test_save_then_read_roundtrip(self, tmp_path):
         db = tmp_path / "catalog.db"
@@ -106,29 +301,52 @@ class TestDatabasePragmasAndSchema:
         rows = get_game_files(db, table)
         assert rows == [("Android/a.bundle", "https://cdn/a", "md5", "h1", 10, None)]
 
-    def test_ios_tables_have_the_existing_catalog_schema(self, tmp_path):
-        db = tmp_path / "catalog.db"
-        init_database(db)
-        conn = sqlite3.connect(db)
-        old_schema = conn.execute("PRAGMA table_info(global_android)").fetchall()
-        global_ios_schema = conn.execute("PRAGMA table_info(global_ios)").fetchall()
-        japan_ios_schema = conn.execute("PRAGMA table_info(japan_ios)").fetchall()
-        conn.close()
 
-        assert global_ios_schema == old_schema
-        assert japan_ios_schema == old_schema
+# ---------------------------------------------------------------------------
+# Rebuild from the old schema (spec §4)
+# ---------------------------------------------------------------------------
 
-        for platform in (Platform.GLOBAL_ANDROID, "global-ios", "japan-ios"):
-            table = get_table_name(platform)
-            save_game_files(db, table, [
-                ("iOS/a.bundle", "https://cdn/a", "md5", "h1", 10, None),
-            ])
-            assert get_game_files(db, table) == [
-                ("iOS/a.bundle", "https://cdn/a", "md5", "h1", 10, None),
-            ]
-
-    def test_reopening_old_seeded_database_preserves_existing_data_and_cache(self, tmp_path):
+class TestRebuild:
+    def test_old_schema_is_dropped_and_japan_api_cache_kept(self, tmp_path):
         db = tmp_path / "legacy.db"
+        _seed_old_schema(db)
+
+        init_database(db)
+
+        tables = _table_names(db)
+        assert set(OLD_TABLES) & tables == set()
+        assert NEW_TABLES <= tables
+        for table_name in NEW_TABLES - {"japan_api_cache"}:
+            assert _row_count(db, table_name) == 0, table_name
+
+        conn = sqlite3.connect(db)
+        api_cache = conn.execute(
+            "SELECT id, version, api_url FROM japan_api_cache"
+        ).fetchall()
+        conn.close()
+        assert api_cache == [(1, "1.2.3", "https://api.example")]
+
+        # No stale version row → every target is due for a check...
+        for target in TARGETS:
+            assert should_check_version(db, target) is True, target
+        # ...and no catalog revision survives.
+        for target in TARGETS:
+            assert get_revision(db, target) is None, target
+
+    def test_old_tables_reappearing_reset_new_tables(self, tmp_path):
+        # Simulates rollback to the old version and back: data from before the
+        # rollback must not be trusted, because the old version pruned the
+        # cache against a catalog the new rows don't describe.
+        db = tmp_path / "rolled-back.db"
+        init_database(db)
+        save_game_files(db, "global_android", [
+            ("Android/a.bundle", "https://cdn/a", "md5", "h1", 10, None),
+        ])
+        save_game_files(db, "japan_windows", [
+            ("Pack.zip", "https://jp/Pack.zip", "crc32", "1", 10, ["a.bundle"]),
+        ])
+        update_version(db, "global-android", "1.0.0")
+
         conn = sqlite3.connect(db)
         conn.execute("""CREATE TABLE versions (
             platform TEXT PRIMARY KEY,
@@ -137,128 +355,58 @@ class TestDatabasePragmasAndSchema:
             last_update TIMESTAMP NOT NULL,
             defer_until TIMESTAMP
         )""")
-        old_table_names = (
-            "global_android",
-            "japan_android",
-            "japan_windows",
-        )
-        for table_name in old_table_names:
-            conn.execute(f"""CREATE TABLE {table_name} (
-                path TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                hash_type TEXT NOT NULL,
-                hash_value TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                bundle_files TEXT
-            )""")
-        conn.execute("""CREATE TABLE japan_api_cache (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            version TEXT NOT NULL,
-            api_url TEXT NOT NULL
-        )""")
-
-        old_platforms = (
-            "global-android",
-            "japan-android",
-            "japan-windows",
-        )
-        for platform in old_platforms:
-            conn.execute(
-                "INSERT INTO versions "
-                "(platform, version, last_check, last_update, defer_until) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    platform,
-                    f"version-{platform}",
-                    "2024-02-03T04:05:06",
-                    "2024-01-02T03:04:05",
-                    "2099-01-01T00:00:00",
-                ),
-            )
         conn.execute(
-            "INSERT INTO japan_api_cache (id, version, api_url) VALUES (1, ?, ?)",
-            ("1.2.3", "https://api.example"),
+            "INSERT INTO versions (platform, version, last_check, last_update) "
+            "VALUES (?, ?, ?, ?)",
+            ("global-android", "0.9.0", "2024-01-01T00:00:00", "2024-01-01T00:00:00"),
         )
-        # Seed rows with plain SQL: a genuinely old database has no
-        # catalog_revision table, which save_game_files now writes to.
-        for platform in old_platforms:
-            conn.execute(
-                f"INSERT INTO {get_table_name(platform)} "
-                "(path, url, hash_type, hash_value, size, bundle_files) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (f"{platform}/a.bundle", "https://cdn/a", "md5", platform, 10, None),
-            )
         conn.commit()
         conn.close()
 
-        conn = sqlite3.connect(db)
-        old_schema = {
-            row[0]: row[1]
-            for row in conn.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
-        old_versions = conn.execute(
-            "SELECT platform, version, last_check, last_update, defer_until "
-            "FROM versions ORDER BY platform"
-        ).fetchall()
-        old_api_cache = conn.execute(
-            "SELECT id, version, api_url FROM japan_api_cache"
-        ).fetchall()
-        conn.close()
-        old_catalogs = {
-            platform: get_game_files(db, get_table_name(platform))
-            for platform in old_platforms
-        }
-
-        cache_root = tmp_path / "zip_cache"
-        for platform in old_platforms:
-            marker = cache_root / platform / "keep.txt"
-            marker.parent.mkdir(parents=True)
-            marker.write_text(platform)
-        old_cache = {
-            str(path.relative_to(cache_root)): path.read_text()
-            for path in cache_root.rglob("*")
-            if path.is_file()
-        }
-
         init_database(db)
 
-        conn = sqlite3.connect(db)
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
-        schema_after = {
-            row[0]: row[1]
-            for row in conn.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
-            ).fetchall()
-        }
-        versions_after = conn.execute(
-            "SELECT platform, version, last_check, last_update, defer_until "
-            "FROM versions ORDER BY platform"
-        ).fetchall()
-        api_cache_after = conn.execute(
-            "SELECT id, version, api_url FROM japan_api_cache"
-        ).fetchall()
-        conn.close()
+        tables = _table_names(db)
+        assert "versions" not in tables
+        assert {"global_android_files", "japan_windows_packs"} <= tables
+        assert _row_count(db, "global_android_files") == 0
+        assert _row_count(db, "japan_windows_packs") == 0
+        assert _row_count(db, "japan_windows_bundles") == 0
+        assert _row_count(db, "revisions") == 0
+        assert _row_count(db, "target_versions") == 0
+        assert should_check_version(db, "global-android") is True
+        assert get_revision(db, "global-android") is None
 
-        assert {"global_ios", "japan_ios"} <= tables
-        assert {name: schema_after[name] for name in old_schema} == old_schema
-        assert versions_after == old_versions
-        assert api_cache_after == old_api_cache
-        assert {
-            platform: get_game_files(db, get_table_name(platform))
-            for platform in old_platforms
-        } == old_catalogs
-        assert {
-            str(path.relative_to(cache_root)): path.read_text()
-            for path in cache_root.rglob("*")
-            if path.is_file()
-        } == old_cache
+    def test_current_schema_needs_no_write_lock(self, tmp_path):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+
+        holder = sqlite3.connect(db)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            init_database(db)
+            elapsed = time.monotonic() - started
+        finally:
+            holder.rollback()
+            holder.close()
+        # A write attempt would wait out the 5s busy timeout.
+        assert elapsed < 1.0
+
+    def test_concurrent_init_of_old_db(self, tmp_path):
+        db = tmp_path / "legacy.db"
+        _seed_old_schema(db, with_catalog_rows=False)
+
+        def run():
+            init_database(db)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(run) for _ in range(4)]
+            for future in futures:
+                future.result()  # re-raises any thread exception
+
+        tables = _table_names(db)
+        assert set(OLD_TABLES) & tables == set()
+        assert NEW_TABLES <= tables
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +431,7 @@ class TestVersionLogic:
         old_time = (datetime.now() - timedelta(hours=5)).isoformat()
         conn = sqlite3.connect(db)
         conn.execute(
-            "INSERT INTO versions (platform, version, last_check, last_update) VALUES (?, ?, ?, ?)",
+            "INSERT INTO target_versions (platform, version, last_check, last_update) VALUES (?, ?, ?, ?)",
             ("global-android", "1.0.0", old_time, old_time),
         )
         conn.commit()
@@ -316,7 +464,7 @@ def _insert_due_row(db, platform="japan-android"):
     old = (datetime.now() - timedelta(hours=5)).isoformat()
     conn = sqlite3.connect(db)
     conn.execute(
-        "INSERT INTO versions (platform, version, last_check, last_update) VALUES (?, ?, ?, ?)",
+        "INSERT INTO target_versions (platform, version, last_check, last_update) VALUES (?, ?, ?, ?)",
         (platform, "1.0.0", old, old),
     )
     conn.commit()
@@ -325,7 +473,7 @@ def _insert_due_row(db, platform="japan-android"):
 
 def _read_defer(db, platform="japan-android"):
     conn = sqlite3.connect(db)
-    row = conn.execute("SELECT defer_until FROM versions WHERE platform = ?", (platform,)).fetchone()
+    row = conn.execute("SELECT defer_until FROM target_versions WHERE platform = ?", (platform,)).fetchone()
     conn.close()
     return row[0] if row else None
 
@@ -368,40 +516,74 @@ class TestDeferLogic:
         assert _read_defer(db) is None
 
     def test_set_defer_noop_without_row(self, db):
-        # no catalog row yet -> nothing stale to serve -> defer is a no-op
+        # no version row yet -> nothing stale to serve -> defer is a no-op
         set_defer(db, "japan-android", datetime.now() + timedelta(minutes=10))
         assert should_check_version(db, "japan-android") is True
 
 
-class TestDeferMigration:
-    def test_adds_defer_until_to_legacy_db(self, tmp_path):
-        db = tmp_path / "legacy.db"
-        conn = sqlite3.connect(db)
-        conn.execute(
-            """CREATE TABLE versions (
-                platform TEXT PRIMARY KEY,
-                version TEXT NOT NULL,
-                last_check TIMESTAMP NOT NULL,
-                last_update TIMESTAMP NOT NULL
-            )"""
-        )
-        conn.commit()
-        conn.close()
-
-        init_database(db)  # should ALTER the missing column in
-
-        conn = sqlite3.connect(db)
-        cols = {c[1] for c in conn.execute("PRAGMA table_info(versions)").fetchall()}
-        conn.close()
-        assert "defer_until" in cols
-
-
 # ---------------------------------------------------------------------------
-# catalog revision
+# save_game_files — row shape
 # ---------------------------------------------------------------------------
 
 ROW_A = ("Android/a.bundle", "https://cdn/a", "md5", "AB12", 10, None)
 ROW_B = ("Android/b.bundle", "https://cdn/b", "md5", "cd34", 20, None)
+
+PACK_A = ("Pack_A.zip", "https://jp/Pack_A.zip", "crc32", "111", 100,
+          ["B/y.bundle", "A/x.bundle"])
+PACK_B = ("Pack_B.zip", "https://jp/Pack_B.zip", "crc32", "222", 200,
+          ["C/z.bundle"])
+
+
+class TestSaveGameFiles:
+    def test_rows_round_trip_with_order_and_duplicate_members(self, tmp_path):
+        db = tmp_path / "save.db"
+        init_database(db)
+        packs = [
+            PACK_A,
+            ("Pack_C.zip", "https://jp/Pack_C.zip", "crc32", "333", 300,
+             ["z.bundle", "a.bundle", "z.bundle"]),
+        ]
+        save_game_files(db, "japan_windows", packs)
+        assert get_game_files(db, "japan_windows") == packs
+
+    def test_global_members_are_none_and_empty_japan_is_a_list(self, tmp_path):
+        db = tmp_path / "save.db"
+        init_database(db)
+        save_game_files(db, "global_ios", [ROW_A])
+        save_game_files(db, "japan_ios", [
+            ("Empty.zip", "https://jp/Empty.zip", "crc32", "1", 10, []),
+        ])
+        assert get_game_files(db, "global_ios")[0][5] is None
+        assert get_game_files(db, "japan_ios")[0][5] == []
+
+    def test_unknown_table_raises(self, tmp_path):
+        db = tmp_path / "save.db"
+        init_database(db)
+        with pytest.raises(ValueError):
+            save_game_files(db, "nope", [ROW_A])
+
+
+# ---------------------------------------------------------------------------
+# catalog revision (spec §5)
+# ---------------------------------------------------------------------------
+
+# The expected revisions are written here by hand as the literal payload of
+# spec §5 — rows ordered by path, one JSON array line per row, then one JSON
+# string line per bundle name in stored order. `ensure_ascii` default applies.
+GLOBAL_PAYLOAD = (
+    '["Android/a.bundle","https://cdn/a","md5","ab12",10]\n'
+    '["Android/b.bundle","https://cdn/b","md5","cd34",20]\n'
+)
+GLOBAL_REVISION = "cf94c8d0e575c90f4536b53a9836df01ff13b4963a6d9f3dd36486fbf1f9095f"
+
+JAPAN_PAYLOAD = (
+    '["Pack_A.zip","https://jp/Pack_A.zip","crc32","111",100]\n'
+    '"B/y.bundle"\n'
+    '"A/x.bundle"\n'
+    '["Pack_B.zip","https://jp/Pack_B.zip","crc32","222",200]\n'
+    '"C/z.bundle"\n'
+)
+JAPAN_REVISION = "36d69380b997f599ba536a514bbb3ec361a346adb778ae1d3c10010769aa3a48"
 
 
 class TestCatalogRevision:
@@ -416,13 +598,51 @@ class TestCatalogRevision:
         with pytest.raises(ValueError):
             get_revision(db, "nope")
 
-    def test_save_sets_revision(self, tmp_path):
+    def test_revision_hash_format(self, tmp_path):
         db = tmp_path / "r.db"
         init_database(db)
-        save_game_files(db, "global_android", [ROW_A])
-        digest, changed_at = get_revision(db, "global-android")
-        assert len(digest) == 64
-        assert isinstance(changed_at, datetime)
+        # Pin the literals so a spec drift fails here, not only downstream.
+        assert hashlib.sha256(GLOBAL_PAYLOAD.encode()).hexdigest() == GLOBAL_REVISION
+        assert hashlib.sha256(JAPAN_PAYLOAD.encode()).hexdigest() == JAPAN_REVISION
+
+        save_game_files(db, "global_android", [ROW_B, ROW_A])  # unsorted input
+        assert get_revision(db, "global-android")[0] == GLOBAL_REVISION
+        save_game_files(db, "japan_windows", [PACK_A, PACK_B])
+        assert get_revision(db, "japan-windows")[0] == JAPAN_REVISION
+
+    def test_revision_sensitivity(self, tmp_path):
+        db = tmp_path / "r.db"
+        init_database(db)
+
+        def revision(files):
+            save_game_files(db, "japan_windows", files)
+            return get_revision(db, "japan-windows")[0]
+
+        base = revision([PACK_A, PACK_B])
+
+        # Row order and hash_value casing are not changes.
+        assert revision([
+            PACK_B[:3] + (PACK_B[3].upper(),) + PACK_B[4:],
+            PACK_A[:3] + (PACK_A[3].lower(),) + PACK_A[4:],
+        ]) == base
+
+        # Bundle order inside a pack is part of the catalog.
+        assert revision([
+            PACK_A[:5] + (["A/x.bundle", "B/y.bundle"],),
+            PACK_B,
+        ]) != base
+
+        # Moving a name to another pack is a change.
+        assert revision([
+            PACK_A[:5] + (["B/y.bundle"],),
+            PACK_B[:5] + (["A/x.bundle", "C/z.bundle"],),
+        ]) != base
+
+        # A duplicate name is a change.
+        assert revision([
+            PACK_A[:5] + (PACK_A[5] + ["B/y.bundle"],),
+            PACK_B,
+        ]) != base
 
     def test_content_change_changes_hash(self, tmp_path):
         db = tmp_path / "r.db"
@@ -437,6 +657,7 @@ class TestCatalogRevision:
         init_database(db)
         save_game_files(db, "global_android", [ROW_A, ROW_B])
         first = get_revision(db, "global-android")
+        time.sleep(0.01)
         # different order + hash casing only: not a change
         save_game_files(db, "global_android", [
             ROW_B[:3] + (ROW_B[3].upper(),) + ROW_B[4:],
@@ -450,12 +671,15 @@ class TestCatalogRevision:
         save_game_files(db, "global_android", [ROW_A])
         assert get_revision(db, "global-ios") is None
 
-    def test_clear_platform_db_removes_revision(self, tmp_path):
+    def test_clear_platform_db_removes_rows_and_revision(self, tmp_path):
         db = tmp_path / "r.db"
         init_database(db)
-        save_game_files(db, "global_android", [ROW_A])
-        clear_platform_db(db, "global-android")
-        assert get_revision(db, "global-android") is None
+        save_game_files(db, "japan_windows", [PACK_A])
+        clear_platform_db(db, "japan-windows")
+        assert get_game_files(db, "japan_windows") == []
+        assert get_revision(db, "japan-windows") is None
+        assert _row_count(db, "japan_windows_packs") == 0
+        assert _row_count(db, "japan_windows_bundles") == 0
 
     def test_refetch_same_content_after_clear_gives_same_hash(self, tmp_path):
         db = tmp_path / "r.db"
@@ -466,48 +690,84 @@ class TestCatalogRevision:
         save_game_files(db, "global_android", [ROW_A])
         assert get_revision(db, "global-android")[0] == first
 
-    def test_init_backfills_preexisting_catalog(self, tmp_path):
+    def test_revision_matches_stored_rows_after_save_and_clear(self, tmp_path):
         db = tmp_path / "r.db"
         init_database(db)
-        save_game_files(db, "global_android", [ROW_A])
-        expected = get_revision(db, "global-android")[0]
-        conn = sqlite3.connect(db)
-        conn.execute("DROP TABLE catalog_revision")
-        conn.commit()
-        conn.close()
-        init_database(db)
-        assert get_revision(db, "global-android")[0] == expected
+        # Paths whose code-point order differs from case-folded order, plus
+        # non-ASCII bundle names.
+        global_rows = [
+            ("a/y.bundle", "https://cdn/y", "md5", "EF56", 30, None),
+            ("B/x.bundle", "https://cdn/x", "md5", "CD34", 20, None),
+        ]
+        japan_rows = [
+            ("Pack_Z.zip", "https://jp/Z.zip", "crc32", "999", 10,
+             ["İx", "ΑΣΑ"]),
+        ]
+        for platform, rows in (
+            ("global-android", global_rows),
+            ("japan-windows", japan_rows),
+        ):
+            table_name = get_table_name(platform)
+            save_game_files(db, table_name, rows)
+            sorted_rows = sorted(rows, key=lambda row: row[0])
+            input_hash = bagfd_database._catalog_hash(sorted_rows)
+            assert stored_catalog_hash(db, table_name) == input_hash
+            assert get_revision(db, platform)[0] == input_hash
 
-    def test_init_does_not_rehash_catalogs_that_have_a_revision(self, tmp_path, monkeypatch):
+        clear_platform_db(db, "global-android")
+        assert get_game_files(db, "global_android") == []
+        assert get_revision(db, "global-android") is None
+        assert _row_count(db, "revisions") == 1  # japan_windows still there
+
+
+class TestCatalogMatchesRevision:
+    def test_true_for_reordered_rows_and_hash_case(self, tmp_path):
         db = tmp_path / "r.db"
         init_database(db)
-        save_game_files(db, "global_android", [ROW_A])
+        save_game_files(db, "global_android", [ROW_A, ROW_B])
+        assert catalog_matches_revision(db, "global_android", [ROW_B, ROW_A])
+        assert catalog_matches_revision(db, "global_android", [
+            ROW_A[:3] + ("ab12",) + ROW_A[4:],
+            ROW_B,
+        ])
 
-        def fail(rows):
-            raise AssertionError("catalog was hashed again")
-
-        monkeypatch.setattr("bagfd.database._catalog_hash", fail)
-        init_database(db)
-
-    def test_init_backfills_only_the_table_missing_a_revision(self, tmp_path, monkeypatch):
+    def test_false_for_changed_content(self, tmp_path):
         db = tmp_path / "r.db"
         init_database(db)
-        save_game_files(db, "global_android", [ROW_A])
-        save_game_files(db, "global_ios", [ROW_B])
-        expected = get_revision(db, "global-ios")[0]
-        conn = sqlite3.connect(db)
-        conn.execute("DELETE FROM catalog_revision WHERE table_name = 'global_ios'")
-        conn.commit()
-        conn.close()
+        save_game_files(db, "japan_windows", [PACK_A])
+        assert not catalog_matches_revision(db, "japan_windows", [PACK_B])
 
-        real = bagfd_database._catalog_hash
-        hashed = []
-
-        def spy(rows):
-            hashed.append(len(rows))
-            return real(rows)
-
-        monkeypatch.setattr("bagfd.database._catalog_hash", spy)
+    def test_false_when_never_saved(self, tmp_path):
+        db = tmp_path / "r.db"
         init_database(db)
-        assert hashed == [1]
-        assert get_revision(db, "global-ios")[0] == expected
+        assert not catalog_matches_revision(db, "global_android", [ROW_A])
+
+
+# ---------------------------------------------------------------------------
+# get_file_hashes — prune input
+# ---------------------------------------------------------------------------
+
+class TestGetFileHashes:
+    def test_global_paths(self, tmp_path):
+        db = tmp_path / "h.db"
+        init_database(db)
+        save_game_files(db, "global_android", [ROW_A, ROW_B])
+        assert get_file_hashes(db, "global_android") == {
+            "Android/a.bundle": ("md5", "AB12"),
+            "Android/b.bundle": ("md5", "cd34"),
+        }
+
+    def test_japan_comes_from_packs(self, tmp_path):
+        db = tmp_path / "h.db"
+        init_database(db)
+        save_game_files(db, "japan_windows", [PACK_A, PACK_B])
+        assert get_file_hashes(db, "japan_windows") == {
+            "Pack_A.zip": ("crc32", "111"),
+            "Pack_B.zip": ("crc32", "222"),
+        }
+
+    def test_unknown_table_raises(self, tmp_path):
+        db = tmp_path / "h.db"
+        init_database(db)
+        with pytest.raises(ValueError):
+            get_file_hashes(db, "nope")
