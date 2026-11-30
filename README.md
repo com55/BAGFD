@@ -121,6 +121,29 @@ files = client.query(
 )
 ```
 
+#### Several patterns at once
+
+Pass a list to search for many names in one call. This reads the catalog once, which is much faster than calling `query` once per name.
+
+```python
+files = client.query(['ch0230', '*ch0231*meshes*'], platform=Platform.GLOBAL_ANDROID)
+
+# Give each pattern its own matching rule with FileFilter
+from bagfd.filter import FileFilter
+
+files = client.query(
+    [
+        FileFilter('assets-_mx-characters', FilterMethod.STARTS_WITH),
+        FileFilter('CH0230', match_case=True),
+    ],
+    platform=Platform.GLOBAL_ANDROID,
+)
+```
+
+The result is one flat list in catalog order; a file matched by several patterns appears once, so match the names again if you need to know which pattern found what. A list of strings shares `filter_method` and `match_case`, and `AUTO` is detected for each string on its own. `FileFilter` objects carry their own rules, so passing a `filter_method` or `match_case=True` with them raises `ValueError`. An empty list returns `[]`.
+
+The catalog is searched inside SQLite. Substring searches such as `*name*` still scan every file name; exact names and prefixes (`name*`) use an index.
+
 `query` returns `list[FileInfo]`. The `platform` field retains the composite storage target (`global-ios`, for example) for both legacy and split calls. The computed `server` and `device_platform` properties return `Server` and bare `Platform` enum values. They are properties, not dataclass fields, so they do not appear in `dataclasses.asdict()` or CLI query JSON. The existing query JSON schema continues to use the composite `platform` field.
 
 | Field | Global Android/iOS | Japan Android/iOS/Windows |
@@ -233,7 +256,7 @@ Without `server`, bulk methods accept `all`, one legacy composite, or a list/tup
 
 ### `get_revision` — detect catalog changes
 
-`get_revision(target)` returns `(hash, changed_at)` for one composite target, or `None` if no catalog has been stored yet. `hash` is a sha256 fingerprint of the stored catalog; save it when you read the catalog, and a different value on a later call means the catalog changed since. This also catches same-version changes such as hotfix bundles, which `version` alone does not show.
+`get_revision(target)` returns `(hash, changed_at)` for one composite target, or `None` if no catalog has been stored yet. `hash` is a sha256 fingerprint of the stored catalog; save it when you read the catalog, and a different value on a later call means the catalog changed since. This also catches same-version changes such as hotfix bundles, which `version` alone does not show. The way `hash` is computed changed together with the catalog schema, so a saved hash from an earlier release differs once after upgrading even if the content did not change.
 
 ```python
 rev = client.get_revision('global-ios')
@@ -272,7 +295,17 @@ The data directory defaults to `platformdirs.user_data_dir("BAGFD")`, or can be 
 
 The composite target directories remain in place. iOS uses `global-ios` and `japan-ios`. Files cached by older versions at the target root are not reused; a catalog refresh prunes those flat files.
 
-Catalog table names use the composite target with hyphens replaced by underscores (`global_ios`, `japan_ios`). The three existing table names remain unchanged.
+Catalog tables are named after the composite target with hyphens replaced by underscores: `global_<platform>_files` holds one row per Global bundle, and `japan_<platform>_packs` with `japan_<platform>_bundles` hold Japan ZIP packs and their member names. These tables are internal; read the catalog through the client.
+
+### Upgrading from an earlier catalog schema
+
+A `catalog.db` written by an earlier release is rebuilt in place the first time the client opens it: the old catalog is dropped, not converted, and downloaded again when first needed (the cached Japan server address is kept). So:
+
+- **Upgrade while the game servers are reachable.** Until the first download succeeds there is no cached catalog to fall back on, and lookups raise `ResourceUnavailableError` (`update_background=True` returns an empty result until then).
+- The first refresh counts as a catalog change: cached Japan ZIP packs are re-checked and files extracted from them are cleared, and cached Global files are re-hashed.
+- **Don't share one `catalog.db` between old and new releases at the same time.** Going back to an old release is possible; it and a later upgrade each rebuild the catalog again.
+
+A catalog whose file names or paths contain a NUL character, or text that cannot be encoded as UTF-8, is treated as malformed and the cached catalog is kept.
 
 ## Acknowledgement
 
