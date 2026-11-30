@@ -450,7 +450,7 @@ class BlueArchiveGameFilesDownloader:
         Raises:
             TypeError: If ``files`` is not a list of `FileInfo` records.
             ValueError: If records span targets, a Global record has no catalog
-                path, or a catalog path escapes the cache directory.
+                path, or a Global catalog path escapes the cache directory.
             ResourceUnavailableError: If the first catalog download fails.
         """
         if not isinstance(files, list) or not all(
