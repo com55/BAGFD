@@ -48,6 +48,7 @@ from .database import (
     clear_cache_for_platform,
     clear_platform_db,
     get_game_files,
+    get_game_files_by_path,
     get_revision,
     get_table_name,
     init_database,
@@ -56,7 +57,7 @@ from .database import (
 from .downloader import DownloadItem, PathLockManager, _hash_matches, download_files
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
-from .filter import AnyFilter, FileFilter
+from .filter import AnyFilter, FileFilter, NameSet
 from .models import (
     DownloadResult,
     FileInfo,
@@ -360,22 +361,27 @@ class BlueArchiveGameFilesDownloader:
                     if max_files is not None and count > max_files:
                         raise TooManyFilesError(count, max_files)
         else:
-            all_files = self._query_platform(FileFilter("*", FilterMethod.GLOB), target)
+            # Load only what was selected, not the whole catalog.
             if split_target(target)[0] is Server.GLOBAL:
                 requested_paths = set()
                 for fi in selected_files:
                     if fi.path is None:
                         raise ValueError("Global FileInfo is missing its catalog path")
                     requested_paths.add(fi.path)
-                catalog_paths = {fi.path for fi in all_files}
-                matches = [fi for fi in all_files if fi.path in requested_paths]
+                matches = [
+                    self._global_record(target, row)
+                    for row in get_game_files_by_path(
+                        self.db_path, get_table_name(target), requested_paths,
+                    )
+                ]
+                catalog_paths = {fi.path for fi in matches}
                 missing_records = [
                     fi for fi in selected_files if fi.path not in catalog_paths
                 ]
             else:
                 requested_names = {fi.name for fi in selected_files}
-                catalog_names = {fi.name for fi in all_files}
-                matches = [fi for fi in all_files if fi.name in requested_names]
+                matches = self._query_platform(NameSet(requested_names), target)
+                catalog_names = {fi.name for fi in matches}
                 missing_records = [
                     fi for fi in selected_files if fi.name not in catalog_names
                 ]
@@ -776,19 +782,26 @@ class BlueArchiveGameFilesDownloader:
         if cache_dir is not None:
             clear_cache_for_platform(Path(cache_dir), platform, self._file_locks)
 
-    def _query_platform(self, f: FileFilter | AnyFilter, platform: str) -> list[FileInfo]:
+    @staticmethod
+    def _global_record(platform: str, row: tuple) -> FileInfo:
+        """Build the `FileInfo` of one Global catalog row."""
+        path, url, hash_type, hash_value, size, _bundle = row
+        return FileInfo(
+            name=path.split('/')[-1], platform=platform, path=path, url=url,
+            hash_type=hash_type, hash_value=hash_value, size=size, pack=None,
+        )
+
+    def _query_platform(
+        self, f: FileFilter | AnyFilter | NameSet, platform: str,
+    ) -> list[FileInfo]:
         """Match ``f`` against the catalog rows for ``platform``."""
         rows = get_game_files(self.db_path, get_table_name(platform))
         result: list[FileInfo] = []
         target_server, _device = split_target(platform)
         if target_server is Server.GLOBAL:
-            for path, url, hash_type, hash_value, size, _bundle in rows:
-                name = path.split('/')[-1]
-                if f.matches(name):
-                    result.append(FileInfo(
-                        name=name, platform=platform, path=path, url=url,
-                        hash_type=hash_type, hash_value=hash_value, size=size, pack=None,
-                    ))
+            for row in rows:
+                if f.matches(row[0].split('/')[-1]):
+                    result.append(self._global_record(platform, row))
         else:
             for pack_name, url, hash_type, hash_value, pack_size, bundle_files_json in rows:
                 bundle_files = json.loads(bundle_files_json) if bundle_files_json else []

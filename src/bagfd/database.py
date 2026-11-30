@@ -566,6 +566,40 @@ def get_game_files(db_path: Path, table_name: str) -> list:
     return results
 
 
+def get_game_files_by_path(db_path: Path, table_name: str, paths: set[str]) -> list:
+    """Get only the rows whose ``path`` is in ``paths``.
+
+    Uses the primary key, so the rest of the catalog is never loaded.
+
+    Returns:
+        Entries shaped like `get_game_files`; unknown paths are simply absent.
+
+    Raises:
+        ValueError: If table name is invalid.
+    """
+    _validate_table_name(table_name)
+    wanted = sorted(paths)
+    conn = _connect(db_path)
+    try:
+        # One read transaction, so a catalog refresh between chunks can't mix
+        # two versions. sqlite3 doesn't open one for SELECTs by itself.
+        conn.execute("BEGIN")
+        cursor = conn.cursor()
+        results: list = []
+        # Older SQLite builds allow at most 999 parameters per statement.
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            cursor.execute(
+                f"SELECT path, url, hash_type, hash_value, size, bundle_files "
+                f"FROM {table_name} WHERE path IN ({','.join('?' * len(chunk))})",
+                chunk,
+            )
+            results.extend(cursor.fetchall())
+        return results
+    finally:
+        conn.close()
+
+
 def get_revision(db_path: Path, platform: str) -> Optional[Tuple[str, datetime]]:
     """Get the catalog revision of a platform.
 

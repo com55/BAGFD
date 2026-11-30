@@ -105,3 +105,14 @@ class AnyFilter:
         if not self._match_case:
             name = name.lower()
         return self._combined.match(name) is not None
+
+
+class NameSet:
+    """Match exactly the given names."""
+
+    def __init__(self, names: set[str]):
+        self._names = names
+
+    def matches(self, name: str) -> bool:
+        """Return True if ``name`` is one of the names."""
+        return name in self._names

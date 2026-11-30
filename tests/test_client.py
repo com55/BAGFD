@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+import bagfd.database
 from bagfd import (
     BlueArchiveGameFilesDownloader,
     FileInfo,
@@ -837,6 +838,224 @@ class TestDownloadGuard:
 
         assert len(paths) == 1
         assert len(download.call_args.args[0]) == 1
+
+
+# ---------------------------------------------------------------------------
+# get_latest_files(records): load only what was selected
+# ---------------------------------------------------------------------------
+
+class TestRecordsPathLoadsSelectionOnly:
+    @staticmethod
+    def _global_client(tmp_path, paths):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(c.db_path, get_table_name("global-android"), [
+            (path, f"https://cdn/{i}", "md5", "x", 1, None)
+            for i, path in enumerate(paths)
+        ])
+        _seed_versions(c.db_path)
+        return c
+
+    @staticmethod
+    def _delivered(c, records, tmp_path):
+        with patch('bagfd.client.download_files', side_effect=_fake_download):
+            paths = c.get_latest_files(records, cache_dir=tmp_path / 'c')
+        root = tmp_path / 'c' / 'global-android'
+        return sorted(p.relative_to(root).as_posix() for p in paths)
+
+    def test_global_does_not_load_the_whole_catalog(self, tmp_path, monkeypatch):
+        c = self._global_client(tmp_path, ["A/one.bundle", "B/one.bundle", "A/two.bundle"])
+        selected = [r for r in c.query("one", "global-android") if r.path == "A/one.bundle"]
+
+        def fail(*args):
+            raise AssertionError("whole catalog loaded")
+
+        monkeypatch.setattr("bagfd.client.get_game_files", fail)
+
+        assert self._delivered(c, selected, tmp_path) == ["A/one.bundle"]
+
+    def test_global_large_selection_with_duplicates_and_odd_names(self, tmp_path):
+        paths = [f"A/f{i:04d}.bundle" for i in range(1200)] + [
+            "A/it's \"quoted\" %_?.bundle", "A/unselected.bundle",
+        ]
+        c = self._global_client(tmp_path, paths)
+        selected = [
+            r for r in c.query("*", "global-android") if "unselected" not in r.path
+        ]
+
+        delivered = self._delivered(c, selected + selected[:3], tmp_path)
+
+        assert delivered == sorted(paths[:-1])
+
+    def test_global_skips_records_gone_from_the_catalog(self, tmp_path, caplog):
+        c = self._global_client(tmp_path, ["A/one.bundle", "A/two.bundle"])
+        selected = c.query("*", "global-android")
+        save_game_files(c.db_path, get_table_name("global-android"), [
+            ("A/two.bundle", "https://cdn/new", "md5", "x", 1, None),
+        ])
+
+        assert self._delivered(c, selected, tmp_path) == ["A/two.bundle"]
+        assert "Skipped 1 FileInfo record(s)" in caplog.text
+
+    def test_global_large_selection_reads_one_catalog_version(
+        self, tmp_path, monkeypatch,
+    ):
+        paths = [f"A/f{i:04d}.bundle" for i in range(1200)]
+        c = self._global_client(tmp_path, paths)
+        table = get_table_name("global-android")
+        real_connect = bagfd.database._connect
+
+        def refresh():
+            monkeypatch.setattr("bagfd.database._connect", real_connect)
+            save_game_files(c.db_path, table, [
+                (path, "https://cdn/new", "md5", "new", 1, None) for path in paths
+            ])
+
+        class Cursor:
+            """Lets another writer commit right after the first chunk is read."""
+
+            def __init__(self, cursor):
+                self.cursor = cursor
+                self.fetches = 0
+
+            def execute(self, *args):
+                self.cursor.execute(*args)
+                return self
+
+            def fetchall(self):
+                rows = self.cursor.fetchall()
+                self.fetches += 1
+                if self.fetches == 1:
+                    refresh()
+                return rows
+
+        class Connection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def cursor(self):
+                return Cursor(self.conn.cursor())
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        monkeypatch.setattr(
+            "bagfd.database._connect", lambda path: Connection(real_connect(path)),
+        )
+
+        rows = bagfd.database.get_game_files_by_path(c.db_path, table, set(paths))
+
+        assert len(rows) == 1200
+        assert {row[3] for row in rows} == {"x"}
+        assert {row[3] for row in get_game_files(c.db_path, table)} == {"new"}
+
+    def test_global_large_selection_fits_old_sqlite_parameter_limit(
+        self, tmp_path, monkeypatch,
+    ):
+        paths = [f"A/f{i:04d}.bundle" for i in range(1200)]
+        c = self._global_client(tmp_path, paths)
+        real_connect = bagfd.database._connect
+
+        def limited(path):
+            conn = real_connect(path)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            return conn
+
+        monkeypatch.setattr("bagfd.database._connect", limited)
+
+        rows = bagfd.database.get_game_files_by_path(
+            c.db_path, get_table_name("global-android"), set(paths),
+        )
+
+        assert len(rows) == 1200
+
+    @staticmethod
+    def _japan_client(tmp_path, packs):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            (name, f"https://jp/{name}", "crc32", "1", size, json.dumps(members))
+            for name, size, members in packs
+        ])
+        _seed_versions(c.db_path)
+        return c
+
+    @staticmethod
+    def _japan_selected(c, records, tmp_path, monkeypatch):
+        """Return {pack: members} that ``records`` would fetch."""
+        seen = {}
+
+        def deliver(packs, *args):
+            seen.update({name: set(m) for name, (_, m) in packs.items()})
+            return [tmp_path / member for _, m in packs.values() for member in m]
+
+        monkeypatch.setattr(c, "_get_japan_cached", deliver)
+        c.get_latest_files(records)
+        return seen
+
+    def test_japan_selection_is_case_exact_and_prefers_the_smallest_pack(
+        self, tmp_path, monkeypatch,
+    ):
+        c = self._japan_client(tmp_path, [
+            ("Big.zip", 900, ["x.bundle", "X.bundle"]),
+            ("Small.zip", 100, ["x.bundle"]),
+        ])
+        selected = [
+            r for r in c.query("x.bundle", "japan-android") if r.name == "x.bundle"
+        ]
+
+        assert self._japan_selected(c, selected, tmp_path, monkeypatch) == {
+            "Small.zip": {"x.bundle"},
+        }
+
+    def test_japan_skips_records_gone_from_the_catalog(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        c = self._japan_client(tmp_path, [("A.zip", 1, ["one.bundle", "two.bundle"])])
+        selected = c.query("*.bundle", "japan-android")
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, json.dumps(["two.bundle"])),
+        ])
+
+        assert self._japan_selected(c, selected, tmp_path, monkeypatch) == {
+            "A.zip": {"two.bundle"},
+        }
+        assert "Skipped 1 FileInfo record(s)" in caplog.text
+
+    def test_japan_selection_entirely_gone_returns_nothing(self, tmp_path, caplog):
+        c = self._japan_client(tmp_path, [("A.zip", 1, ["one.bundle"])])
+        selected = c.query("one.bundle", "japan-android")
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            ("A.zip", "https://jp/A.zip", "crc32", "2", 1, json.dumps(["new.bundle"])),
+        ])
+
+        assert c.get_latest_files(selected) == []
+        assert "Skipped 1 FileInfo record(s)" in caplog.text
+
+    def test_japan_builds_records_for_the_selection_only(self, tmp_path, monkeypatch):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        _seed_japan(c.db_path)
+        _seed_versions(c.db_path)
+        selected = c.query("ch0230_a.bundle", "japan-android")
+        real = c._query_platform
+        built = []
+
+        def spy(f, platform):
+            records = real(f, platform)
+            built.extend(records)
+            return records
+
+        monkeypatch.setattr(c, "_query_platform", spy)
+        packs_seen = {}
+
+        def deliver(packs, *args):
+            packs_seen.update({name: set(members) for name, (_, members) in packs.items()})
+            return [tmp_path / "ch0230_a.bundle"]
+
+        monkeypatch.setattr(c, "_get_japan_cached", deliver)
+
+        c.get_latest_files(selected)
+
+        assert [r.name for r in built] == ["ch0230_a.bundle"] * len(selected)
+        assert list(packs_seen.values()) == [{"ch0230_a.bundle"}]
 
 
 # ---------------------------------------------------------------------------
