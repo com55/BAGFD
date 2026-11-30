@@ -100,12 +100,12 @@ def _needs_rebuild(cursor: sqlite3.Cursor) -> bool:
     """Whether the schema must be dropped and recreated.
 
     A database needs a rebuild when it still holds any legacy table (an old
-    release, or a rollback that recreated one) or is missing any catalog table
-    (fresh, or interrupted before it finished). A fully migrated database —
-    every catalog table present, no legacy table — is left untouched.
+    release, or a rollback that recreated one) or is missing any table the new
+    schema owns — catalog or state (spec §4). A fully migrated database is left
+    untouched.
     """
     existing = _existing_tables(cursor)
-    return bool(existing & set(LEGACY_TABLES)) or not set(CATALOG_TABLES) <= existing
+    return bool(existing & set(LEGACY_TABLES)) or not set(REBUILD_TABLES) <= existing
 
 
 def init_database(db_path: Path) -> None:
@@ -137,10 +137,10 @@ def init_database(db_path: Path) -> None:
     # set before anything else writes the header (incl. switching to WAL) and
     # before any table exists.
     conn = sqlite3.connect(db_path, timeout=5)
-    conn.execute("PRAGMA auto_vacuum=FULL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA journal_mode=WAL")
     try:
+        conn.execute("PRAGMA auto_vacuum=FULL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         # Serialize with other processes opening the same old database, then
         # re-check inside the lock: the first of them may have rebuilt it.
         conn.execute("BEGIN IMMEDIATE")
@@ -267,18 +267,25 @@ def _catalog_hash(rows: Iterable[tuple]) -> str:
 
 
 def _stored_catalog_rows(
-    cursor: sqlite3.Cursor, table_name: str
+    cursor: sqlite3.Cursor, table_name: str, *, path_order: bool = False
 ) -> Iterable[tuple]:
     """Stream ``(path, url, hash_type, hash_value, size, names)`` from a table.
 
-    A Global table has no members, so its sixth field is None. Rows arrive in
-    path order and each Japan pack's names in ``position`` order; the cursor
-    stays open, so the catalog is never materialized as a list.
+    A Global table has no members, so its sixth field is None. Each Japan
+    pack's names arrive in ``position`` order; the cursor stays open, so the
+    catalog is never materialized as a list.
+
+    ``path_order=False`` yields rows in *stored* order (Global by ``rowid``,
+    Japan by ``id``) — the order `get_game_files` returns, as the old
+    unnormalized table did. ``path_order=True`` sorts by ``path`` for the
+    revision hash, whose payload is defined in code-point order (spec §5).
     """
     if table_name in JAPAN_TABLE_NAMES:
+        # Global's file table has no `id`; its stored order key is `rowid`.
+        order = "path" if path_order else "id"
         packs = cursor.execute(
             f"SELECT id, path, url, hash_type, hash_value, size "
-            f"FROM {table_name}_packs ORDER BY path"
+            f"FROM {table_name}_packs ORDER BY {order}"
         )
         # A separate cursor: the pack query above is still being iterated.
         bundle_cursor = cursor.connection.cursor()
@@ -290,17 +297,20 @@ def _stored_catalog_rows(
             names = [row[0] for row in bundle_cursor.execute(bundle_sql, (pack_id,))]
             yield path, url, hash_type, hash_value, size, names
     else:
+        order = "path" if path_order else "rowid"
         yield from cursor.execute(
             f"SELECT path, url, hash_type, hash_value, size, NULL "
-            f"FROM {table_name}_files ORDER BY path"
+            f"FROM {table_name}_files ORDER BY {order}"
         )
 
 
 def stored_catalog_hash(db_path: Path, table_name: str) -> str:
     """Revision hash of the catalog currently stored in ``table_name``.
 
-    Computed by streaming the table, so it equals `_catalog_hash` of the rows
-    passed to `save_game_files`. An empty table hashes the empty payload.
+    Computed by streaming the table in path order — one read transaction, so a
+    concurrent refresh can't mix two catalog versions — so it equals
+    `_catalog_hash` of the rows passed to `save_game_files`. An empty table
+    hashes the empty payload.
 
     Raises:
         ValueError: If table name is invalid.
@@ -308,7 +318,11 @@ def stored_catalog_hash(db_path: Path, table_name: str) -> str:
     _validate_table_name(table_name)
     conn = _connect(db_path)
     try:
-        return _catalog_hash(_stored_catalog_rows(conn.cursor(), table_name))
+        # sqlite3 doesn't open a read transaction for SELECTs by itself, and
+        # this reader spans many statements.
+        conn.execute("BEGIN")
+        cursor = conn.cursor()
+        return _catalog_hash(_stored_catalog_rows(cursor, table_name, path_order=True))
     finally:
         conn.close()
 
@@ -646,6 +660,10 @@ def _delete_cache_entry(entry: Path) -> None:
 def save_game_files(db_path: Path, table_name: str, files: list) -> None:
     """Replace a platform's catalog and its revision in one transaction.
 
+    Does nothing when the new revision hash equals the stored one: an unchanged
+    catalog writes no rows and ``changed_at`` does not move. The stored order
+    is the order of ``files`` (Global by ``rowid``, Japan by pack ``id``).
+
     Args:
         db_path: Path to the SQLite database.
         table_name: Logical catalog table (``global_android``, ``japan_windows``, …).
@@ -675,9 +693,10 @@ def _write_catalog(cursor: sqlite3.Cursor, table_name: str, files: list) -> None
     """Replace the catalog rows and revision within the caller's transaction."""
     new_hash = _catalog_hash(sorted(files, key=lambda entry: entry[0]))
     # `changed_at` only moves when the content fingerprint actually changes.
-    # An unchanged catalog writes no rows at all (spec: no rewrite, no prune).
+    # An unchanged catalog writes no rows at all (spec: no rewrite, no prune),
+    # so the hash alone decides and `changed_at` is not read here.
     row = cursor.execute(
-        "SELECT hash, changed_at FROM revisions WHERE table_name = ?", (table_name,)
+        "SELECT hash FROM revisions WHERE table_name = ?", (table_name,)
     ).fetchone()
     if row is not None and row[0] == new_hash:
         return
@@ -702,17 +721,21 @@ def _write_catalog(cursor: sqlite3.Cursor, table_name: str, files: list) -> None
             )
     else:
         cursor.execute(f"DELETE FROM {table_name}_files")
+
+        def global_rows():
+            """One row at a time: the catalog is never a second full list."""
+            for path, url, hash_type, hash_value, size, _members in files:
+                filename = path.split("/")[-1]
+                yield (
+                    path, url, hash_type, hash_value, size,
+                    filename, filename.lower(),
+                )
+
         cursor.executemany(
             f"INSERT INTO {table_name}_files "
             "(path, url, hash_type, hash_value, size, filename, filename_lc) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    path, url, hash_type, hash_value, size,
-                    path.split("/")[-1], path.split("/")[-1].lower(),
-                )
-                for path, url, hash_type, hash_value, size, _members in files
-            ],
+            global_rows(),
         )
 
     cursor.execute(
@@ -747,11 +770,16 @@ def clear_platform_db(db_path: Path, platform: str) -> None:
 
 
 def get_game_files(db_path: Path, table_name: str) -> list:
-    """Get all game files from database.
+    """Get all game files from database, in stored order.
 
     Internal reader kept for tests: returns rows shaped like `save_game_files`
-    input (Global's sixth field is None, Japan's is a ``list[str]``). The real
-    query paths use SQL instead of loading the whole table.
+    input (Global's sixth field is None, Japan's is a ``list[str]``), in the
+    order they were saved — Global by ``rowid``, Japan by pack ``id`` and
+    member ``position``. The real query paths use SQL instead of loading the
+    whole table.
+
+    All rows come from one read transaction, so a catalog refresh that commits
+    mid-read can't mix two versions.
 
     Args:
         db_path: Path to the SQLite database.
@@ -766,6 +794,9 @@ def get_game_files(db_path: Path, table_name: str) -> list:
     _validate_table_name(table_name)
     conn = _connect(db_path)
     try:
+        # sqlite3 doesn't open a read transaction for SELECTs by itself, and
+        # this reader spans many statements (Japan: one per pack).
+        conn.execute("BEGIN")
         return list(_stored_catalog_rows(conn.cursor(), table_name))
     finally:
         conn.close()
@@ -774,15 +805,22 @@ def get_game_files(db_path: Path, table_name: str) -> list:
 def get_game_files_by_path(db_path: Path, table_name: str, paths: set[str]) -> list:
     """Get only the rows whose ``path`` is in ``paths``.
 
+    Global tables only (``global_android``, ``global_ios``): it reads
+    ``<table>_files`` by path. A Japan table raises `ValueError`.
+
     Uses the primary key, so the rest of the catalog is never loaded.
 
     Returns:
         Entries shaped like `get_game_files`; unknown paths are simply absent.
 
     Raises:
-        ValueError: If table name is invalid.
+        ValueError: If table name is invalid, or names a Japan table.
     """
     _validate_table_name(table_name)
+    if table_name in JAPAN_TABLE_NAMES:
+        raise ValueError(
+            f"get_game_files_by_path supports Global tables only, not {table_name!r}"
+        )
     wanted = sorted(paths)
     conn = _connect(db_path)
     try:

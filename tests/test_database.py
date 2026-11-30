@@ -16,6 +16,7 @@ from bagfd.database import (
     clear_platform_db,
     get_file_hashes,
     get_game_files,
+    get_game_files_by_path,
     get_revision,
     get_stored_version,
     get_table_name,
@@ -87,9 +88,13 @@ def _seed_old_schema(db, with_catalog_rows=True):
     """Create the pre-normalization schema with raw SQL.
 
     A genuinely old database predates the new tables, so it cannot be built
-    with `save_game_files`.
+    with `save_game_files`. Like any database an old release left behind, it is
+    already in WAL mode — seeding it as rollback-journal (the SQLite default)
+    makes concurrent `init_database` calls contend on a shared lock file and
+    fail intermittently with "database is locked".
     """
     conn = sqlite3.connect(db)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("""CREATE TABLE versions (
         platform TEXT PRIMARY KEY,
         version TEXT NOT NULL,
@@ -408,6 +413,21 @@ class TestRebuild:
         assert set(OLD_TABLES) & tables == set()
         assert NEW_TABLES <= tables
 
+    @pytest.mark.parametrize("missing", ["revisions", "target_versions"])
+    def test_missing_state_table_needs_rebuild(self, tmp_path, missing):
+        # Spec §4: a database holds every new table, state tables included,
+        # or the whole schema is rebuilt.
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        conn = sqlite3.connect(db)
+        conn.execute(f"DROP TABLE {missing}")
+        conn.commit()
+        conn.close()
+
+        init_database(db)
+
+        assert missing in _table_names(db)
+
 
 # ---------------------------------------------------------------------------
 # should_check_version / update_version / get_stored_version
@@ -564,6 +584,187 @@ class TestSaveGameFiles:
 
 
 # ---------------------------------------------------------------------------
+# stored order (spec §6: Global by rowid, Japan by packs.id + position)
+# ---------------------------------------------------------------------------
+
+# Deliberately not in path order (p06 sorts between p03 and p09).
+GLOBAL_UNSORTED = [
+    ("Android/p09.bundle", "https://cdn/p09", "md5", "h09", 9, None),
+    ("Android/p03.bundle", "https://cdn/p03", "md5", "h03", 3, None),
+    ("Android/p06.bundle", "https://cdn/p06", "md5", "h06", 6, None),
+]
+
+JAPAN_UNSORTED = [
+    ("Pack_M.zip", "https://jp/Pack_M.zip", "crc32", "1", 10, ["m.bundle"]),
+    ("Pack_A.zip", "https://jp/Pack_A.zip", "crc32", "2", 20, ["a.bundle"]),
+    ("Pack_Z.zip", "https://jp/Pack_Z.zip", "crc32", "3", 30, ["z.bundle"]),
+]
+
+
+class TestStoredOrder:
+    def test_global_returns_rows_in_saved_order(self, tmp_path):
+        db = tmp_path / "order.db"
+        init_database(db)
+        save_game_files(db, "global_android", GLOBAL_UNSORTED)
+        assert get_game_files(db, "global_android") == GLOBAL_UNSORTED
+
+    def test_japan_returns_packs_in_saved_order(self, tmp_path):
+        db = tmp_path / "order.db"
+        init_database(db)
+        save_game_files(db, "japan_windows", JAPAN_UNSORTED)
+        assert get_game_files(db, "japan_windows") == JAPAN_UNSORTED
+
+    def test_global_revision_hash_still_uses_path_order(self, tmp_path):
+        db = tmp_path / "order.db"
+        init_database(db)
+        save_game_files(db, "global_android", GLOBAL_UNSORTED)
+        expected = bagfd_database._catalog_hash(
+            sorted(GLOBAL_UNSORTED, key=lambda row: row[0])
+        )
+        assert get_revision(db, "global-android")[0] == expected
+        assert stored_catalog_hash(db, "global_android") == expected
+
+    def test_japan_revision_hash_still_uses_path_order(self, tmp_path):
+        db = tmp_path / "order.db"
+        init_database(db)
+        save_game_files(db, "japan_windows", JAPAN_UNSORTED)
+        expected = bagfd_database._catalog_hash(
+            sorted(JAPAN_UNSORTED, key=lambda row: row[0])
+        )
+        assert get_revision(db, "japan-windows")[0] == expected
+        assert stored_catalog_hash(db, "japan_windows") == expected
+
+    def test_resaved_catalog_takes_a_fresh_stored_order(self, tmp_path):
+        db = tmp_path / "order.db"
+        init_database(db)
+        save_game_files(db, "global_android", GLOBAL_UNSORTED)
+        # Changed content (new hash_value), reversed: a rewrite, so the new
+        # stored order applies. An unchanged catalog is not written at all
+        # (spec §5), so it would keep the old rowids.
+        reordered = [
+            (path, url, hash_type, "new", size, members)
+            for path, url, hash_type, _old, size, members in reversed(GLOBAL_UNSORTED)
+        ]
+        save_game_files(db, "global_android", reordered)
+        assert get_game_files(db, "global_android") == reordered
+
+
+class TestStoredCatalogSnapshot:
+    """Readers must see one committed catalog version (spec §6)."""
+
+    OLD_PACKS = [
+        ("Pack_1.zip", "https://jp/1.zip", "crc32", "1", 10, ["one.bundle"]),
+        ("Pack_2.zip", "https://jp/2.zip", "crc32", "2", 20, ["two.bundle"]),
+    ]
+    NEW_PACKS = [
+        ("Pack_1.zip", "https://jp/1.zip", "crc32", "9", 10, ["nine.bundle"]),
+        ("Pack_2.zip", "https://jp/2.zip", "crc32", "8", 20, ["eight.bundle"]),
+    ]
+
+    @staticmethod
+    def _commit_before_last_pack_bundles(db, monkeypatch):
+        """Commit a new catalog from another connection mid-read.
+
+        Fires just before the second distinct pack's bundle query, so a reader
+        without a snapshot mixes the old pack list with the new names.
+        """
+        real_connect = bagfd_database._connect
+        state = {"packs": set()}
+
+        def save():
+            # Through a fresh connection, as another process would.
+            monkeypatch.setattr(bagfd_database, "_connect", real_connect)
+            try:
+                save_game_files(
+                    db, "japan_windows", TestStoredCatalogSnapshot.NEW_PACKS,
+                )
+            finally:
+                monkeypatch.setattr(
+                    bagfd_database, "_connect", wrapper_connect,
+                )
+            state["saved"] = True
+
+        class Cursor:
+            def __init__(self, cursor, connection):
+                self.cursor = cursor
+                self.connection = connection
+
+            def execute(self, sql, params=()):
+                if "_bundles" in sql and params:
+                    state["packs"].add(params[0])
+                    if len(state["packs"]) == 2 and not state.get("saved"):
+                        save()
+                self.cursor.execute(sql, params)
+                return self
+
+            def __iter__(self):
+                return iter(self.cursor)
+
+            def __getattr__(self, name):
+                return getattr(self.cursor, name)
+
+        class Connection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def cursor(self):
+                return Cursor(self.conn.cursor(), self)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        def wrapper_connect(path):
+            return Connection(real_connect(path))
+
+        monkeypatch.setattr(bagfd_database, "_connect", wrapper_connect)
+        return state
+
+    def test_get_game_files_japan_reads_one_catalog_version(self, tmp_path, monkeypatch):
+        db = tmp_path / "snap.db"
+        init_database(db)
+        save_game_files(db, "japan_windows", self.OLD_PACKS)
+        state = self._commit_before_last_pack_bundles(db, monkeypatch)
+
+        assert get_game_files(db, "japan_windows") == self.OLD_PACKS
+        assert state.get("saved") is True
+
+        monkeypatch.undo()
+        assert get_game_files(db, "japan_windows") == self.NEW_PACKS
+
+    def test_stored_catalog_hash_reads_one_catalog_version(self, tmp_path, monkeypatch):
+        db = tmp_path / "snap.db"
+        init_database(db)
+        save_game_files(db, "japan_windows", self.OLD_PACKS)
+        expected = stored_catalog_hash(db, "japan_windows")
+        state = self._commit_before_last_pack_bundles(db, monkeypatch)
+
+        assert stored_catalog_hash(db, "japan_windows") == expected
+        assert state.get("saved") is True
+
+
+# ---------------------------------------------------------------------------
+# get_game_files_by_path is Global-only
+# ---------------------------------------------------------------------------
+
+class TestGetGameFilesByPath:
+    def test_global_returns_selected_rows(self, tmp_path):
+        db = tmp_path / "bypath.db"
+        init_database(db)
+        save_game_files(db, "global_android", GLOBAL_UNSORTED)
+        rows = get_game_files_by_path(
+            db, "global_android", {"Android/p09.bundle", "Android/p03.bundle"},
+        )
+        assert sorted(rows) == sorted(GLOBAL_UNSORTED[:2])
+
+    @pytest.mark.parametrize("table_name", sorted(bagfd_database.JAPAN_TABLE_NAMES))
+    def test_japan_table_raises(self, tmp_path, table_name):
+        db = tmp_path / "bypath.db"
+        init_database(db)
+        with pytest.raises(ValueError, match="Global"):
+            get_game_files_by_path(db, table_name, {"Pack_A.zip"})
+
+
+# ---------------------------------------------------------------------------
 # catalog revision (spec §5)
 # ---------------------------------------------------------------------------
 
@@ -609,6 +810,16 @@ class TestCatalogRevision:
         assert get_revision(db, "global-android")[0] == GLOBAL_REVISION
         save_game_files(db, "japan_windows", [PACK_A, PACK_B])
         assert get_revision(db, "japan-windows")[0] == JAPAN_REVISION
+
+    def test_save_returns_hex_hash_and_timestamp(self, tmp_path):
+        db = tmp_path / "r.db"
+        init_database(db)
+        save_game_files(db, "global_android", [ROW_A])
+        revision_hash, changed_at = get_revision(db, "global-android")
+        assert isinstance(revision_hash, str)
+        assert len(revision_hash) == 64
+        assert all(c in "0123456789abcdef" for c in revision_hash)
+        assert isinstance(changed_at, datetime)
 
     def test_revision_sensitivity(self, tmp_path):
         db = tmp_path / "r.db"

@@ -929,7 +929,6 @@ def _japan_ios_session(bundle_catalog: dict) -> MagicMock:
 
 class TestNulInCatalogIsMalformed:
     """A NUL in catalog text is refused as malformed (SQLite truncates it)."""
-
     @pytest.mark.parametrize("has_cached", [True, False])
     def test_global_resource_path_with_nul(self, tmp_path, has_cached):
         db = tmp_path / "catalog.db"
@@ -1033,6 +1032,143 @@ class TestNulInCatalogIsMalformed:
         session = _japan_ios_session({"FullPatchPacks": [{
             "PackName": "IOS_bad.zip", "Crc": 4, "PackSize": 5,
             "BundleFiles": [{"Name": "member\x00.bundle"}],
+        }], "UpdatePacks": []})
+
+        with patch(
+            "bagfd.yostar.get_yostar_base_config",
+            return_value={"game_latest_version": version},
+        ):
+            if has_cached:
+                changed = fetch_japan_servers(
+                    session, db, check_interval=timedelta(seconds=-1),
+                    requested_targets=["japan-ios"],
+                )
+
+                assert changed == {"japan-ios": False}
+                assert get_game_files(db, "japan_ios") == old_rows
+                assert get_revision(db, "japan-ios") == old_revision
+                assert get_stored_version(db, "japan-ios") == version
+                assert _read_defer(db, "japan-ios") is not None
+            else:
+                with pytest.raises(ResourceUnavailableError):
+                    fetch_japan_servers(
+                        session, db, check_interval=timedelta(seconds=-1),
+                        requested_targets=["japan-ios"],
+                    )
+
+                assert get_game_files(db, "japan_ios") == []
+                assert get_revision(db, "japan-ios") is None
+                assert get_stored_version(db, "japan-ios") is None
+                assert _read_defer(db, "japan-ios") is None
+
+
+class TestSurrogateInCatalogIsMalformed:
+    """A lone surrogate in catalog text is refused like a NUL (it can't be stored)."""
+
+    LONE = "a\ud800"
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_global_resource_path_with_lone_surrogate(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        old_rows = [
+            ("GameData/Android/old.bundle", "https://cdn.example/old.bundle", "md5", "old", 5, None),
+        ]
+        old_version = "1.89.111111"
+        old_revision = None
+        if has_cached:
+            update_version(db, "global-android", old_version, is_new_version=True)
+            save_game_files(db, "global_android", old_rows)
+            old_revision = get_revision(db, "global-android")
+        session = _global_android_session(
+            # In a directory component: only the resource-path guard sees it.
+            _global_android_manifest(f"GameData/Android/{self.LONE}/bad.bundle")
+        )
+
+        if has_cached:
+            changed = fetch_global_android(session, db, force=True)
+
+            assert changed is False
+            assert get_game_files(db, "global_android") == old_rows
+            assert get_revision(db, "global-android") == old_revision
+            assert get_stored_version(db, "global-android") == old_version
+            assert _read_defer(db, "global-android") is not None
+        else:
+            with pytest.raises(ResourceUnavailableError):
+                fetch_global_android(session, db, force=True)
+
+            assert get_game_files(db, "global_android") == []
+            assert get_revision(db, "global-android") is None
+            assert get_stored_version(db, "global-android") is None
+            assert _read_defer(db, "global-android") is None
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_japan_pack_name_with_lone_surrogate(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        version = "1.72.436321"
+        old_rows = [
+            ("IOS_old.zip", "https://cdn.example/catalog/iOS_PatchPack/IOS_old.zip", "crc32", "-7", 7, []),
+        ]
+        old_revision = None
+        if has_cached:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+            update_version(db, "japan-ios", version, is_new_version=True)
+            save_game_files(db, "japan_ios", old_rows)
+            old_revision = get_revision(db, "japan-ios")
+        else:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+        session = _japan_ios_session({"FullPatchPacks": [{
+            "PackName": f"IOS_{self.LONE}.zip", "Crc": 4, "PackSize": 5,
+            "BundleFiles": [{"Name": "a.bundle"}],
+        }], "UpdatePacks": []})
+
+        with patch(
+            "bagfd.yostar.get_yostar_base_config",
+            return_value={"game_latest_version": version},
+        ):
+            if has_cached:
+                changed = fetch_japan_servers(
+                    session, db, check_interval=timedelta(seconds=-1),
+                    requested_targets=["japan-ios"],
+                )
+
+                assert changed == {"japan-ios": False}
+                assert get_game_files(db, "japan_ios") == old_rows
+                assert get_revision(db, "japan-ios") == old_revision
+                assert get_stored_version(db, "japan-ios") == version
+                assert _read_defer(db, "japan-ios") is not None
+            else:
+                with pytest.raises(ResourceUnavailableError):
+                    fetch_japan_servers(
+                        session, db, check_interval=timedelta(seconds=-1),
+                        requested_targets=["japan-ios"],
+                    )
+
+                assert get_game_files(db, "japan_ios") == []
+                assert get_revision(db, "japan-ios") is None
+                assert get_stored_version(db, "japan-ios") is None
+                assert _read_defer(db, "japan-ios") is None
+
+    @pytest.mark.parametrize("has_cached", [True, False])
+    def test_japan_bundle_member_name_with_lone_surrogate(self, tmp_path, has_cached):
+        db = tmp_path / "catalog.db"
+        init_database(db)
+        version = "1.72.436321"
+        old_rows = [
+            ("IOS_old.zip", "https://cdn.example/catalog/iOS_PatchPack/IOS_old.zip", "crc32", "-7", 7, []),
+        ]
+        old_revision = None
+        if has_cached:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+            update_version(db, "japan-ios", version, is_new_version=True)
+            save_game_files(db, "japan_ios", old_rows)
+            old_revision = get_revision(db, "japan-ios")
+        else:
+            set_cached_japan_api_url(db, version, "https://fake/api")
+        session = _japan_ios_session({"FullPatchPacks": [{
+            "PackName": "IOS_bad.zip", "Crc": 4, "PackSize": 5,
+            "BundleFiles": [{"Name": f"member{self.LONE}.bundle"}],
         }], "UpdatePacks": []})
 
         with patch(

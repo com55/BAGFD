@@ -251,6 +251,55 @@ class TestQuery:
             client.query('ch0230', platform='switch')
 
 
+class TestQueryStoredOrder:
+    """Results follow the catalog's stored order, not path order (spec §6)."""
+
+    def test_global_results_follow_saved_order(self, tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        paths = ["Android/p09.bundle", "Android/p03.bundle", "Android/p06.bundle"]
+        save_game_files(c.db_path, get_table_name("global-android"), [
+            (path, f"https://cdn/{path}", "md5", "x", 1, None) for path in paths
+        ])
+        _seed_versions(c.db_path)
+
+        assert [fi.path for fi in c.query("*", "global-android")] == paths
+
+    def test_japan_results_follow_saved_order(self, tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        packs = [
+            ("Pack_M.zip", ["m.bundle"]),
+            ("Pack_A.zip", ["a.bundle"]),
+            ("Pack_Z.zip", ["z.bundle"]),
+        ]
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            (name, f"https://jp/{name}", "crc32", "1", 10, members)
+            for name, members in packs
+        ])
+        _seed_versions(c.db_path)
+
+        # One bundle per pack: FTS/SQL order would come out path-sorted.
+        results = c.query("*", "japan-android")
+        assert [fi.name for fi in results] == ["m.bundle", "a.bundle", "z.bundle"]
+        # Pack file order inside each pack is also the stored order.
+        assert results[0].pack.files == ["m.bundle"]
+
+    def test_equal_sized_packs_pick_the_one_saved_first(self, tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            # Same size: only the stored order can break the tie.
+            ("Pack_Z.zip", "https://jp/Pack_Z.zip", "crc32", "1", 10, ["same.bundle"]),
+            ("Pack_A.zip", "https://jp/Pack_A.zip", "crc32", "2", 10, ["same.bundle"]),
+        ])
+        _seed_versions(c.db_path)
+
+        results = c.query("same.bundle", "japan-android")
+        assert [fi.pack.name for fi in results] == ["Pack_Z.zip", "Pack_A.zip"]
+        # _group_japan sees the query order; ties keep the first pack seen.
+        packs = c._group_japan(results)
+        assert list(packs) == ["Pack_Z.zip"]
+        assert packs["Pack_Z.zip"][0].name == "Pack_Z.zip"
+
+
 class TestSplitClientApi:
     @pytest.fixture
     def client(self, tmp_path):

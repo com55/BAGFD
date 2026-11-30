@@ -26,22 +26,36 @@ from .targets import split_target
 logger = logging.getLogger(__name__)
 
 
-def _reject_nul(value: str, what: str) -> None:
-    """Reject catalog text SQLite would silently truncate at a NUL."""
+def _reject_malformed_text(value: str, what: str) -> None:
+    """Reject catalog text SQLite or the catalog hash would mishandle.
+
+    A NUL is silently truncated by SQLite's text functions, and a lone
+    surrogate (`"a\\ud800"`) cannot be encoded as UTF-8 when the revision hash
+    is built. Either makes the catalog malformed as a whole: raise ValueError
+    here rather than let a UnicodeEncodeError escape from saving.
+    """
     if "\x00" in value:
         raise ValueError(f"{what} contains a NUL character")
+    # ASCII text (the overwhelming majority) can't hold a surrogate; only pay
+    # for the encode on the rare non-ASCII string, and don't keep the copy.
+    if value.isascii():
+        return
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{what} contains a lone surrogate") from None
 
 
 def _validate_global_rows(rows: list[tuple]) -> None:
     """Reject Global catalog rows SQLite's text functions would mishandle.
 
     SQLite's text functions stop at a NUL, so a name or path holding one could
-    be silently dropped from a query. A malformed catalog is refused as a
-    whole instead.
+    be silently dropped from a query, and a lone surrogate can't be hashed. A
+    malformed catalog is refused as a whole instead.
     """
     for path, _url, _hash_type, _hash_value, _size, _members in rows:
-        _reject_nul(path, f"Global resource path {path!r}")
-        _reject_nul(path.split("/")[-1], "Global filename")
+        # The filename is the path's last segment, so this covers it.
+        _reject_malformed_text(path, f"Global resource path {path!r}")
 
 
 def _decrypt_japan_config(encrypted_data: bytes) -> str:
@@ -402,7 +416,7 @@ def _japan_pack_rows(bundle_data, catalog_root: str, patch_pack: str) -> list[tu
         pack_size = pack.get("PackSize")
         if not isinstance(pack_name, str) or not pack_name:
             raise ValueError("Japan pack is missing PackName")
-        _reject_nul(pack_name, "Japan PackName")
+        _reject_malformed_text(pack_name, "Japan PackName")
         if type(crc) is int:
             crc_text = str(crc)
         elif isinstance(crc, str) and re.fullmatch(r"[+-]?[0-9]+", crc):
@@ -422,7 +436,7 @@ def _japan_pack_rows(bundle_data, catalog_root: str, patch_pack: str) -> list[tu
             member_name = member.get("Name")
             if not isinstance(member_name, str) or not member_name:
                 raise ValueError(f"BundleFiles member has invalid Name in {pack_name}")
-            _reject_nul(member_name, f"BundleFiles member Name in {pack_name}")
+            _reject_malformed_text(member_name, f"BundleFiles member Name in {pack_name}")
             member_names.append(member_name)
 
         files_to_save.append((
