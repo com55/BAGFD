@@ -139,6 +139,8 @@ Global files, including iOS, are downloaded directly and carry per-file metadata
 
 Ensures that matching files exist in a cache directory, downloading missing or stale files and returning their paths. The cache preserves each file's catalog path under `cache_dir/<target>/`. Global targets use direct bundle downloads. Japan targets cache ZIP packs and extract the matching members using their paths inside the ZIP.
 
+For Japan, once a pack has matched its catalog hash (`verify=HASH`), the size and CRC32 of each of its files are saved beside it in `<pack>.meta.json`. While the catalog lists the same pack and the ZIP keeps the same size, later `get_latest_files` calls check only the requested files (`HASH`: size and CRC32; `SIZE`: size; `NONE`: presence) and re-extract any that fail, without hashing the whole pack. Damage elsewhere in the ZIP is noticed only when that part has to be extracted; a pack that cannot restore a requested file is deleted and downloaded again, whatever `verify` is. `download` still checks whole packs.
+
 ```python
 paths = client.get_latest_files(
     'azusa_swimsuit_spr', server=Server.JAPAN, platform=Platform.IOS,
@@ -264,7 +266,7 @@ The data directory defaults to `platformdirs.user_data_dir("BAGFD")`, or can be 
 | Location | Holds |
 |---|---|
 | `data_dir/catalog.db` | file catalogs, version records and catalog revisions, keyed by composite target |
-| `data_dir/zip_cache/<target>/` | cached Japan ZIP packs, including Japan iOS |
+| `data_dir/zip_cache/<target>/` | cached Japan ZIP packs, including Japan iOS, each with its `<pack>.meta.json` |
 | `data_dir/download_cache/<target>/<file path>` | files returned by `get_latest_files`, preserving the catalog or ZIP member path |
 | `./download` (or `output_dir`) | files delivered by `download` |
 

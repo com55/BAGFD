@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Optional, Dict, Tuple
 
 from .downloader import _hash_matches
+from .zipmeta import META_SUFFIX, load_meta
 
 if TYPE_CHECKING:
     from .downloader import PathLockManager
@@ -397,7 +398,9 @@ def prune_stale_cache(
     Unlike `clear_cache_for_platform` (which wipes everything), this keeps any
     cached file whose relative path is still in ``valid_hashes`` *and* whose on-disk
     hash still matches — so a catalog refresh only evicts the files that
-    actually changed or dropped out, not the whole cache.
+    actually changed or dropped out, not the whole cache. A ZIP pack with
+    trusted member metadata for its current hash is kept without re-hashing;
+    metadata is removed together with its pack.
 
     Args:
         cache_dir: Base cache directory path.
@@ -415,12 +418,26 @@ def prune_stale_cache(
             _remove_cache_entry(entry, locks)
         elif entry.is_file():
             key = entry.relative_to(platform_cache).as_posix()
+            if entry.name.endswith(META_SUFFIX) and key not in valid_hashes:
+                continue  # Handled below, once the packs have been decided.
             _prune_cache_entry(entry, valid_hashes.get(key), locks)
         elif entry.is_dir():
             try:
                 entry.rmdir()
             except OSError:
                 pass  # Keep directories containing valid or locked files.
+    for sidecar in platform_cache.rglob(f"*{META_SUFFIX}"):
+        if sidecar.is_file() and not sidecar.with_name(
+            sidecar.name[: -len(META_SUFFIX)]
+        ).exists():
+            _remove_cache_entry(sidecar, locks)
+
+
+def _is_current(entry: Path, valid: Optional[Tuple[str, str]]) -> bool:
+    """Whether ``entry`` still has the content the catalog lists for it."""
+    if valid is None:
+        return False
+    return load_meta(entry, *valid) is not None or _hash_matches(entry, *valid)
 
 
 def _prune_cache_entry(
@@ -436,11 +453,10 @@ def _prune_cache_entry(
             if not acquired:
                 logger.debug(f"Skipped in-use cache file: {entry.name}")
                 return
-            if valid is None or not _hash_matches(entry, valid[0], valid[1]):
+            if not _is_current(entry, valid):
                 _delete_cache_entry(entry)
-    else:
-        if valid is None or not _hash_matches(entry, valid[0], valid[1]):
-            _delete_cache_entry(entry)
+    elif not _is_current(entry, valid):
+        _delete_cache_entry(entry)
 
 
 def _remove_cache_entry(entry: Path, locks: "PathLockManager | None") -> None:

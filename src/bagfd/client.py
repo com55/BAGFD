@@ -15,7 +15,8 @@ an optionally overridden catalog DB):
 
 - ``data_dir/catalog.db``       — the file catalog (path overridable via ``db_path``,
                                   e.g. to keep it off shared/network-backed storage)
-- ``data_dir/zip_cache/<plat>`` — cached JP zip packs (shared by download/get)
+- ``data_dir/zip_cache/<plat>`` — cached JP zip packs (shared by download/get),
+                                  each with its ``<pack>.meta.json`` (see `zipmeta`)
 - ``data_dir/tmp``              — temporary files for the JP bootstrap downloads
 - ``cache_dir/<plat>/<path>``   — files returned by `get_latest_files`, using
                                   catalog or ZIP member paths (default
@@ -35,6 +36,8 @@ import shutil
 import threading
 import uuid
 import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -50,7 +53,7 @@ from .database import (
     init_database,
     prune_stale_cache,
 )
-from .downloader import DownloadItem, PathLockManager, download_files
+from .downloader import DownloadItem, PathLockManager, _hash_matches, download_files
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
 from .filter import AnyFilter, FileFilter
@@ -62,6 +65,7 @@ from .models import (
     TooManyFilesError,
 )
 from .targets import SUPPORTED_TARGETS, normalize_target, resolve_targets, split_target
+from .zipmeta import discard_meta, file_matches, load_meta, meta_path, write_meta
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +86,20 @@ def _extract_member(zf: zipfile.ZipFile, member: str, target: Path) -> None:
         os.replace(temp, dest)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _member_target(
+    dest_dir: Path, dest_root: Path, member: str, with_path: bool,
+) -> Path | None:
+    """Where ``member`` goes under ``dest_dir``, or None if it would escape it."""
+    target = dest_dir / (member if with_path else Path(member).name)
+    try:
+        if target.resolve().is_relative_to(dest_root):
+            return target
+    except ValueError:
+        pass
+    logger.warning(f"Blocked path traversal attempt: {member}")
+    return None
 
 
 class BlueArchiveGameFilesDownloader:
@@ -208,7 +226,9 @@ class BlueArchiveGameFilesDownloader:
         (per ``verify``), so the result is always the current version — whether
         freshly fetched or served from cache. For Japan, zip packs are cached in
         the shared zip cache and the matching members are extracted into
-        ``cache_dir``.
+        ``cache_dir``. Once a pack has matched its catalog hash, later calls
+        check only the requested extracted files against the pack's stored
+        member metadata and re-extract any that fail (see `zipmeta`).
 
         When ``pattern`` is a list of ``FileInfo`` records, the catalog is
         checked for each selected file after the normal freshness check. Records
@@ -403,8 +423,9 @@ class BlueArchiveGameFilesDownloader:
         # Japan: fetch zip packs into the shared zip cache, extract matches.
         packs = self._group_japan(matches)
         zips_dir = self.zip_cache / target
-        self._fetch_japan_zips(packs, zips_dir, verify, workers, show_progress)
-        delivered = self._extract_japan(packs, zips_dir, platform_cache, with_path=True, overwrite=False)
+        delivered = self._get_japan_cached(
+            packs, zips_dir, platform_cache, verify, workers, show_progress,
+        )
         expected = len({fi.name for fi in matches})
         if expected and not delivered:
             raise ResourceUnavailableError(
@@ -822,10 +843,151 @@ class BlueArchiveGameFilesDownloader:
             DownloadItem(
                 url=pk.url, dest=zips_dir / name, size=pk.size,
                 hash_type=pk.hash_type, hash_value=pk.hash_value,
+                sidecar=meta_path(zips_dir / name),
             )
             for name, (pk, _matched) in packs.items()
         ]
         download_files(items, self.session, workers, show_progress, verify=verify, locks=self._file_locks)
+
+    def _get_japan_cached(
+        self,
+        packs: dict[str, tuple[PackInfo, set[str]]],
+        zips_dir: Path,
+        dest_dir: Path,
+        verify: VerifyMethod,
+        workers: int,
+        show_progress: bool,
+    ) -> list[Path]:
+        """Return the matched members in ``dest_dir``, hashing packs only if needed.
+
+        A pack with trusted member metadata is served by checking just the
+        requested files, re-extracting any that are missing or fail the check.
+        Other packs go through the pack-level check and download first; with
+        ``verify=HASH``, a pack that matches its catalog hash gets metadata.
+        """
+        results: dict[str, list[Path]] = {}
+        pending: dict[str, tuple[PackInfo, set[str]]] = {}
+        for name, entry in packs.items():
+            paths = self._deliver_from_metadata(name, entry, zips_dir, dest_dir, verify)
+            if paths is None:
+                pending[name] = entry
+            else:
+                results[name] = paths
+
+        if pending:
+            to_fetch = pending
+            if verify == VerifyMethod.HASH:
+                recorded = self._record_zip_metadata(pending, zips_dir, workers)
+                to_fetch = {n: e for n, e in pending.items() if n not in recorded}
+            self._fetch_japan_zips(to_fetch, zips_dir, verify, workers, show_progress)
+            if verify == VerifyMethod.HASH:
+                self._record_zip_metadata(to_fetch, zips_dir, workers)
+            for name, entry in pending.items():
+                paths = self._deliver_from_metadata(name, entry, zips_dir, dest_dir, verify)
+                if paths is None:
+                    paths = self._extract_japan(
+                        {name: entry}, zips_dir, dest_dir, with_path=True, overwrite=False,
+                    )
+                results[name] = paths
+
+        return [path for name in packs for path in results[name]]
+
+    def _record_zip_metadata(
+        self,
+        packs: dict[str, tuple[PackInfo, set[str]]],
+        zips_dir: Path,
+        workers: int,
+    ) -> set[str]:
+        """Hash the cached packs; write metadata for those matching the catalog.
+
+        Returns:
+            Names of the packs that matched.
+        """
+        def record(name: str) -> bool:
+            pack = packs[name][0]
+            zip_path = zips_dir / name
+            with self._file_locks.lock(zip_path):
+                # Checked under the lock: prune or clean() may delete the pack.
+                try:
+                    matches = zip_path.is_file() and _hash_matches(
+                        zip_path, pack.hash_type, pack.hash_value,
+                    )
+                except OSError as exc:
+                    logger.warning("Could not read %s: %s", name, exc)
+                    matches = False
+                if not matches:
+                    discard_meta(zip_path)
+                    return False
+                write_meta(zip_path, pack.hash_type, pack.hash_value)
+            return True
+
+        if not packs:
+            return set()
+        names = list(packs)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            return {name for name, ok in zip(names, executor.map(record, names)) if ok}
+
+    def _deliver_from_metadata(
+        self,
+        name: str,
+        entry: tuple[PackInfo, set[str]],
+        zips_dir: Path,
+        dest_dir: Path,
+        verify: VerifyMethod,
+    ) -> list[Path] | None:
+        """Serve one pack's matched members using its metadata.
+
+        Returns:
+            The member paths, or None if the pack has no trusted metadata or a
+            member could not be re-extracted correctly from it.
+        """
+        pack, matched = entry
+        zip_path = zips_dir / name
+        if not zip_path.is_file():
+            return None
+        dest_root = dest_dir.resolve()
+        with self._file_locks.lock(zip_path):
+            members = load_meta(zip_path, pack.hash_type, pack.hash_value)
+            if members is None:
+                return None
+            delivered: list[Path] = []
+            damaged: list[tuple[str, Path]] = []
+            for member, (size, crc) in members.items():
+                if member not in matched:
+                    continue
+                target = _member_target(dest_dir, dest_root, member, with_path=True)
+                if target is None:
+                    continue
+                delivered.append(target)
+                if not file_matches(target, size, crc, verify):
+                    damaged.append((member, target))
+            if not damaged:
+                return delivered
+            try:
+                with zipfile.ZipFile(zip_path) as zf:
+                    for member, target in damaged:
+                        info = zf.getinfo(member)
+                        if [info.file_size, info.CRC] != members[member]:
+                            raise zipfile.BadZipFile(f"{member} differs from metadata")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        # Reading to the end checks the CRC32 against ``info``.
+                        _extract_member(zf, member, target)
+            except (zipfile.BadZipFile, zlib.error, EOFError, KeyError) as exc:
+                logger.warning(
+                    "Could not restore files from %s (%s); replacing the pack",
+                    name, exc,
+                )
+                # Drop every failed copy so none of them can be served later,
+                # and the broken pack so SIZE/NONE can't keep reusing it.
+                for _member, target in damaged:
+                    target.unlink(missing_ok=True)
+                discard_meta(zip_path)
+                try:
+                    zip_path.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.warning("Could not remove %s: %s", name, error)
+                return None
+            return delivered
 
     def _extract_japan(
         self,
@@ -860,14 +1022,8 @@ class BlueArchiveGameFilesDownloader:
                 for member in zf.namelist():
                     if member not in matched:
                         continue
-                    rel = member if with_path else Path(member).name
-                    target = dest_dir / rel
-                    try:
-                        if not target.resolve().is_relative_to(dest_root):
-                            logger.warning(f"Blocked path traversal attempt: {member}")
-                            continue
-                    except ValueError:
-                        logger.warning(f"Blocked path traversal attempt: {member}")
+                    target = _member_target(dest_dir, dest_root, member, with_path)
+                    if target is None:
                         continue
                     if not overwrite and target.exists():
                         delivered.append(target)

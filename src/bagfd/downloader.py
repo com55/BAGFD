@@ -108,6 +108,8 @@ class DownloadItem:
         size: Expected size in bytes (used by ``VerifyMethod.SIZE`` / hash fallback).
         hash_type: ``"md5"`` or ``"crc32"`` (used by ``VerifyMethod.HASH``).
         hash_value: Expected hash — md5 hex string, or crc32 as a decimal string.
+        sidecar: A file describing the current content of ``dest``; removed
+            before ``dest`` is rewritten.
     """
 
     url: str
@@ -115,6 +117,7 @@ class DownloadItem:
     size: int | None = None
     hash_type: str | None = None
     hash_value: str | None = None
+    sidecar: Path | None = None
 
 
 def _hash_matches(path: Path, hash_type: str, hash_value: str) -> bool:
@@ -176,6 +179,11 @@ def _download_one(
         if not force and _is_valid_cache(item, verify):
             logger.debug("Cache hit: %s", item.dest.name)
             return item.dest
+        if item.sidecar is not None:
+            try:
+                item.sidecar.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove %s: %s", item.sidecar.name, exc)
         if item.dest.exists():
             item.dest.unlink()
         item.dest.parent.mkdir(parents=True, exist_ok=True)
