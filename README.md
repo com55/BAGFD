@@ -160,7 +160,7 @@ Global files, including iOS, are downloaded directly and carry per-file metadata
 
 ### `get_latest_files` — cache and return paths
 
-Ensures that matching files exist in a cache directory, downloading missing or stale files and returning their paths. The cache preserves each file's catalog path under `cache_dir/<target>/`. Global targets use direct bundle downloads. Japan targets cache ZIP packs and extract the matching members using their paths inside the ZIP.
+Ensures that matching files exist in a cache directory, downloading missing or stale files and returning their paths. The cache preserves each file's catalog path under `cache_dir/<target>/`. Global targets use direct bundle downloads. Japan targets cache ZIP packs and extract the matching members using their paths inside the ZIP. When a Japan file is in several packs, `verify=HASH` uses a pack that is already cached first; otherwise (and always with `SIZE` or `NONE`) the smallest pack is used.
 
 For Japan, once a pack has matched its catalog hash (`verify=HASH`), the size and CRC32 of each of its files are saved beside it in `<pack>.meta.json`. While the catalog lists the same pack and the ZIP keeps the same size, later `get_latest_files` calls check only the requested files (`HASH`: size and CRC32; `SIZE`: size; `NONE`: presence) and re-extract any that fail, without hashing the whole pack. Damage elsewhere in the ZIP is noticed only when that part has to be extracted; a pack that cannot restore a requested file is deleted and downloaded again, whatever `verify` is. `download` still checks whole packs.
 
@@ -188,6 +188,32 @@ selected = client.query(
 )
 paths = client.get_latest_files(selected, verify=VerifyMethod.HASH)
 ```
+
+#### `get_download_size` — ask before downloading
+
+Returns how many bytes `get_latest_files` is expected to download for records
+from `query()`, for example to let a user confirm first. `0` means no game file
+has to be downloaded. Pass the same `cache_dir` and `verify` to both calls.
+
+```python
+selected = client.query(
+    'azusa_swimsuit_spr', server=Server.JAPAN, platform=Platform.IOS,
+)
+size = client.get_download_size(selected)   # bytes
+# ...after the user confirms
+paths = client.get_latest_files(selected)
+```
+
+The number is an estimate of game-file bytes. Nothing is hashed while sizing: a
+cached file or Japan pack is judged by its presence and, unless `verify` is
+`NONE`, its size. For Japan the whole pack is downloaded, and each pack counts
+once. The call checks the catalog when a check is due, like `get_latest_files`;
+if the catalog changed, stale cache files are pruned first, which hashes cached
+files and can take a while. With a custom `cache_dir`, a change picked up by
+`query()` does not prune that directory, so outdated files in it can be counted
+as cached. The real download can also differ if the catalog or cache changes
+before you fetch, or a download fails. It does not describe `download` or
+`download_files`, which always re-download Global files.
 
 Pattern mode also accepts `list[str]`. A file is included if it matches any
 pattern, and overlapping patterns do not duplicate it. `filter_method` applies

@@ -7,6 +7,8 @@ file-oriented operations, each scoped to a single platform:
 - `query` — search the catalog, return rich `FileInfo` metadata.
 - `get_latest_files` — make sure the latest matching files exist in a *cache
   directory* and return their paths there (download-or-reuse).
+  `get_download_size` reports beforehand how many bytes that is expected to
+  download for records returned by `query`.
 - `download` — download the latest matching files into a *user output
   directory* and return a `DownloadResult`.
 
@@ -334,12 +336,7 @@ class BlueArchiveGameFilesDownloader:
                 selected_files = [
                     item for item in pattern if isinstance(item, FileInfo)
                 ]
-                file_platforms = [
-                    self._validate_composite_target(fi.platform) for fi in selected_files
-                ]
-                target = file_platforms[0]
-                if any(item_platform != target for item_platform in file_platforms[1:]):
-                    raise ValueError("All FileInfo records must belong to one target")
+                target = self._records_target(selected_files)
 
                 if server is not None and platform is None:
                     raise ValueError("platform is required when server is supplied")
@@ -372,35 +369,7 @@ class BlueArchiveGameFilesDownloader:
                 )
                 matches = self._query_platform(filters, target, limit)
         else:
-            # Load only what was selected, not the whole catalog.
-            if split_target(target)[0] is Server.GLOBAL:
-                requested_paths = set()
-                for fi in selected_files:
-                    if fi.path is None:
-                        raise ValueError("Global FileInfo is missing its catalog path")
-                    requested_paths.add(fi.path)
-                matches = [
-                    self._global_record(target, row)
-                    for row in get_game_files_by_path(
-                        self.db_path, get_table_name(target), requested_paths,
-                    )
-                ]
-                catalog_paths = {fi.path for fi in matches}
-                missing_records = [
-                    fi for fi in selected_files if fi.path not in catalog_paths
-                ]
-            else:
-                requested_names = {fi.name for fi in selected_files}
-                matches = find_japan_names(self.db_path, target, requested_names)
-                catalog_names = {fi.name for fi in matches}
-                missing_records = [
-                    fi for fi in selected_files if fi.name not in catalog_names
-                ]
-            if missing_records:
-                logger.warning(
-                    "Skipped %d FileInfo record(s) absent from the current %s catalog",
-                    len(missing_records), target,
-                )
+            matches = self._current_records(target, selected_files)
             if not matches:
                 return []
 
@@ -409,21 +378,7 @@ class BlueArchiveGameFilesDownloader:
 
         target_server, _device = split_target(target)
         if target_server is Server.GLOBAL:
-            cache_root = platform_cache.resolve()
-
-            def cache_destination(path: str) -> Path:
-                dest = platform_cache / path
-                if not dest.resolve().is_relative_to(cache_root):
-                    raise ValueError(f"Catalog path escapes cache directory: {path}")
-                return dest
-
-            items = [
-                DownloadItem(
-                    url=fi.url, dest=cache_destination(fi.path), size=fi.size,
-                    hash_type=fi.hash_type, hash_value=fi.hash_value,
-                )
-                for fi in matches
-            ]
+            items = self._global_items(matches, platform_cache)
             delivered = download_files(items, self.session, workers, show_progress, verify=verify, locks=self._file_locks)
             if items and not delivered:
                 raise ResourceUnavailableError(
@@ -455,6 +410,60 @@ class BlueArchiveGameFilesDownloader:
                 len(delivered), expected, target,
             )
         return delivered
+
+    def get_download_size(
+        self,
+        files: list[FileInfo],
+        cache_dir: Path | None = None,
+        verify: VerifyMethod = VerifyMethod.HASH,
+    ) -> int:
+        """Bytes `get_latest_files` is expected to download for ``files``.
+
+        Meant for asking a user to confirm a download. Pass the same
+        ``cache_dir`` and ``verify`` to both calls. Like `get_latest_files`,
+        the records are looked up in the current catalog, records no longer
+        in it are skipped with a warning, and a catalog check that is due runs
+        first. If the catalog changed, stale cache files are pruned then, which
+        hashes cached files and can take a while. Sizing itself downloads no
+        game file, hashes nothing and opens no ZIP: a cached Global file or
+        Japan pack is judged by its presence and, unless ``verify=NONE``, its
+        size. A pack counts once however many selected files it holds, and
+        extracted Japan files whose pack is missing don't make it cached.
+
+        The result is an estimate. The real download can differ if a cached
+        file or pack is damaged or outdated but has the expected size (a large
+        pack preferred because it was cached may then be downloaded again), if
+        the catalog or cache changes before the fetch, or if a download fails
+        or is retried. With a custom ``cache_dir``, a catalog change picked up
+        by `query()` does not prune that directory, so outdated files in it
+        can be counted as cached. `download` and `download_files` re-download
+        Global files regardless, so this does not describe them.
+
+        Args:
+            files: `FileInfo` records returned by `query()`, all of one target.
+            cache_dir: Cache directory that will be passed to `get_latest_files`.
+            verify: Cache-reuse strategy that will be passed to it.
+
+        Returns:
+            The number of bytes; 0 if no game file needs downloading.
+
+        Raises:
+            TypeError: If ``files`` is not a list of `FileInfo` records.
+            ValueError: If records span targets, a Global record has no catalog
+                path, or a catalog path escapes the cache directory.
+            ResourceUnavailableError: If the first catalog download fails.
+        """
+        if not isinstance(files, list) or not all(
+            isinstance(item, FileInfo) for item in files
+        ):
+            raise TypeError("files must be a list of FileInfo records")
+        if not files:
+            return 0
+        target = self._records_target(files)
+        cache_dir = Path(cache_dir) if cache_dir is not None else self.data_dir / "download_cache"
+        self._ensure_fresh(target, cache_dir=cache_dir)
+        matches = self._current_records(target, files)
+        return sum(self._pending_downloads(target, matches, cache_dir, verify).values())
 
     def download(
         self,
@@ -693,6 +702,82 @@ class BlueArchiveGameFilesDownloader:
         """Validate a composite key such as ``global-ios`` (e.g. ``FileInfo.platform``)."""
         server, platform = split_target(target)
         return normalize_target(platform.value, server=server.value)
+
+    def _records_target(self, files: list[FileInfo]) -> str:
+        """The single target of a non-empty list of records."""
+        targets = [self._validate_composite_target(fi.platform) for fi in files]
+        if any(target != targets[0] for target in targets[1:]):
+            raise ValueError("All FileInfo records must belong to one target")
+        return targets[0]
+
+    def _current_records(self, target: str, files: list[FileInfo]) -> list[FileInfo]:
+        """The current catalog's records for the selected ``files``.
+
+        Only what was selected is loaded, not the whole catalog. Records no
+        longer in it are skipped with a warning.
+        """
+        if split_target(target)[0] is Server.GLOBAL:
+            requested_paths = set()
+            for fi in files:
+                if fi.path is None:
+                    raise ValueError("Global FileInfo is missing its catalog path")
+                requested_paths.add(fi.path)
+            matches = [
+                self._global_record(target, row)
+                for row in get_game_files_by_path(
+                    self.db_path, get_table_name(target), requested_paths,
+                )
+            ]
+            catalog_paths = {fi.path for fi in matches}
+            missing_records = [fi for fi in files if fi.path not in catalog_paths]
+        else:
+            requested_names = {fi.name for fi in files}
+            matches = find_japan_names(self.db_path, target, requested_names)
+            catalog_names = {fi.name for fi in matches}
+            missing_records = [fi for fi in files if fi.name not in catalog_names]
+        if missing_records:
+            logger.warning(
+                "Skipped %d FileInfo record(s) absent from the current %s catalog",
+                len(missing_records), target,
+            )
+        return matches
+
+    @staticmethod
+    def _global_items(matches: list[FileInfo], platform_cache: Path) -> list[DownloadItem]:
+        """Download items placing Global ``matches`` under ``platform_cache``."""
+        cache_root = platform_cache.resolve()
+
+        def cache_destination(path: str) -> Path:
+            dest = platform_cache / path
+            if not dest.resolve().is_relative_to(cache_root):
+                raise ValueError(f"Catalog path escapes cache directory: {path}")
+            return dest
+
+        return [
+            DownloadItem(
+                url=fi.url, dest=cache_destination(fi.path), size=fi.size,
+                hash_type=fi.hash_type, hash_value=fi.hash_value,
+            )
+            for fi in matches
+        ]
+
+    def _pending_downloads(
+        self, target: str, matches: list[FileInfo], cache_dir: Path, verify: VerifyMethod,
+    ) -> dict[Path, int]:
+        """``destination -> bytes`` of each game file or pack not yet cached."""
+        if split_target(target)[0] is Server.GLOBAL:
+            wanted = [
+                (item.dest, item.size)
+                for item in self._global_items(matches, cache_dir / target)
+            ]
+        else:
+            zips_dir = self.zip_cache / target
+            packs = self._group_japan(matches, zips_dir, verify)
+            wanted = [(zips_dir / name, pack.size) for name, (pack, _) in packs.items()]
+        return {
+            dest: size for dest, size in wanted
+            if not _is_cached(dest, size, verify)
+        }
 
     def _resolve_platforms(
         self,

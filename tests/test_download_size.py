@@ -172,3 +172,172 @@ class TestPackSelection:
             result = env.client.download_files(records, output_dir=tmp_path / "out")
         assert env.requested == []
         assert result.count == 1
+
+
+FILES = {"Android/a.bundle": b"a" * 100, "Android/b.bundle": b"b" * 250}
+
+
+def _cached_global(env, path):
+    return env.client.data_dir / "download_cache" / GLOBAL / path
+
+
+def _check_parity(env, records, **kwargs):
+    """The reported size equals the bytes a following fetch requests."""
+    size = env.client.get_download_size(records, **kwargs)
+    env.requested.clear()
+    env.client.get_latest_files(records, **kwargs)
+    assert size == env.requested_bytes()
+    return size
+
+
+class TestGlobalSize:
+    @pytest.fixture
+    def records(self, env):
+        env.publish_global(FILES)
+        return env.client.query("*", GLOBAL)
+
+    def test_nothing_cached(self, env, records):
+        assert _check_parity(env, records) == 350
+
+    def test_all_cached_is_zero(self, env, records):
+        env.client.get_latest_files(records)
+        assert _check_parity(env, records) == 0
+
+    def test_partly_cached_counts_the_rest(self, env, records):
+        env.client.get_latest_files(records[:1])
+        assert _check_parity(env, records) == 250
+
+    def test_wrong_size_file_counts(self, env, records):
+        env.client.get_latest_files(records)
+        _cached_global(env, "Android/a.bundle").write_bytes(b"x")
+        assert _check_parity(env, records) == 100
+
+    def test_verify_none_as_string_accepts_existing_file(self, env, records):
+        env.client.get_latest_files(records)
+        _cached_global(env, "Android/a.bundle").write_bytes(b"x")
+        assert _check_parity(env, records, verify="none") == 0
+
+    def test_sizing_does_not_hash_cached_files(self, env, records, monkeypatch):
+        env.client.get_latest_files(records)
+        monkeypatch.setattr(bagfd.downloader, "_hash_matches",
+                            lambda *a: pytest.fail("hashed"))
+        assert env.client.get_download_size(records) == 0
+
+    def test_duplicate_record_counted_once(self, env, records):
+        assert env.client.get_download_size(records + records) == 350
+
+    def test_custom_cache_dir(self, env, records, tmp_path):
+        cache = tmp_path / "mine"
+        env.client.get_latest_files(records, cache_dir=cache)
+        assert env.client.get_download_size(records, cache_dir=cache) == 0
+        assert env.client.get_download_size(records) == 350
+
+    def test_cache_dir_reaches_catalog_refresh(self, env, records, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(env.client, "_ensure_fresh",
+                            lambda target, cache_dir=None, **_: calls.append((target, cache_dir)))
+        env.client.get_download_size(records, cache_dir=tmp_path / "mine")
+        assert calls == [(GLOBAL, tmp_path / "mine")]
+
+    def test_creates_no_cache_directories(self, env, records):
+        env.client.get_download_size(records)
+        assert env.requested == []
+        assert not (env.client.data_dir / "download_cache").exists()
+        assert not env.client.zip_cache.exists()
+
+
+class TestJapanSize:
+    def test_two_packs_each_counted(self, two_packs):
+        env = two_packs
+        records = env.client.query(["a.bundle", "b.bundle"], JAPAN)
+        # Small.zip serves a.bundle; b.bundle only exists in Big.zip.
+        expected = sum(len(env.server["https://jp/" + p]) for p in PACKS)
+        assert _check_parity(env, records) == expected
+
+    def test_one_pack_with_two_files(self, env):
+        env.publish_japan({"Big.zip": PACKS["Big.zip"]})
+        records = env.client.query("*", JAPAN)
+        assert _check_parity(env, records) == len(env.server["https://jp/Big.zip"])
+
+    def test_cached_larger_pack_is_zero(self, two_packs):
+        env = two_packs
+        env.cache_zip("Big.zip")
+        assert _check_parity(env, env.client.query("a.bundle", JAPAN)) == 0
+
+    def test_extracted_files_without_zip_count(self, two_packs):
+        env = two_packs
+        records = env.client.query("a.bundle", JAPAN)
+        env.client.get_latest_files(records)
+        (env.client.zip_cache / JAPAN / "Small.zip").unlink()
+        assert _check_parity(env, records) == len(env.server["https://jp/Small.zip"])
+
+    def test_partly_cached_counts_the_rest(self, env):
+        env.publish_japan({"One.zip": {"a.bundle": A}, "Two.zip": {"b.bundle": b"b" * 700}})
+        records = env.client.query("*", JAPAN)
+        env.cache_zip("One.zip")
+        assert _check_parity(env, records) == len(env.server["https://jp/Two.zip"])
+
+    def test_verify_decides_whether_a_changed_zip_counts(self, env):
+        env.publish_japan({"Small.zip": {"a.bundle": A}})
+        records = env.client.query("a.bundle", JAPAN)
+        # A readable zip whose size differs from the catalog.
+        env.cache_zip("Small.zip", _zip({"a.bundle": A, "extra": b"e"}))
+        assert env.client.get_download_size(records) == len(env.server["https://jp/Small.zip"])
+        assert _check_parity(env, records, verify="none") == 0
+
+    def test_sizing_does_not_hash_or_open_zips(self, two_packs, monkeypatch):
+        env = two_packs
+        records = env.client.query(["a.bundle", "b.bundle"], JAPAN)
+        env.client.get_latest_files(records)
+
+        def fail(*args, **kwargs):
+            raise AssertionError("sizing must not hash or open zips")
+
+        monkeypatch.setattr(bagfd.downloader, "_hash_matches", fail)
+        monkeypatch.setattr(bagfd.client, "_hash_matches", fail)
+        monkeypatch.setattr(zipfile, "ZipFile", fail)
+        assert env.client.get_download_size(records) == 0
+
+    def test_stale_record_uses_current_pack(self, env):
+        env.publish_japan({"Old.zip": {"a.bundle": A}})
+        records = env.client.query("a.bundle", JAPAN)
+        env.publish_japan({"New.zip": {"a.bundle": A, "c.bundle": b"c" * 900}})
+        assert _check_parity(env, records) == len(env.server["https://jp/New.zip"])
+
+
+class TestSizeArguments:
+    def test_empty_list_skips_the_catalog(self, env, monkeypatch):
+        monkeypatch.setattr(env.client, "_ensure_fresh", lambda *a, **k: pytest.fail("checked"))
+        assert env.client.get_download_size([]) == 0
+
+    @pytest.mark.parametrize("bad", ["a.bundle", ["a.bundle"], ("a",)])
+    def test_non_records_raise_type_error(self, env, bad):
+        with pytest.raises(TypeError):
+            env.client.get_download_size(bad)
+
+    def test_mixed_targets_raise(self, env):
+        env.publish_global(FILES)
+        env.publish_japan(PACKS)
+        mixed = env.client.query("*", GLOBAL) + env.client.query("*", JAPAN)
+        with pytest.raises(ValueError, match="one target"):
+            env.client.get_download_size(mixed)
+
+    def test_global_record_without_path_raises(self, env):
+        env.publish_global(FILES)
+        record = env.client.query("a.bundle", GLOBAL)[0]
+        record.path = None
+        with pytest.raises(ValueError, match="catalog path"):
+            env.client.get_download_size([record])
+
+    def test_escaping_catalog_path_raises(self, env):
+        env.publish_global({"../../escape.bundle": b"x"})
+        records = env.client.query("escape.bundle", GLOBAL)
+        with pytest.raises(ValueError, match="escapes cache directory"):
+            env.client.get_download_size(records)
+
+    def test_absent_record_is_skipped_with_warning(self, env, caplog):
+        env.publish_global(FILES)
+        records = env.client.query("a.bundle", GLOBAL)
+        env.publish_global({"Android/b.bundle": b"b"})
+        assert env.client.get_download_size(records) == 0
+        assert "Skipped 1 FileInfo record" in caplog.text
