@@ -1083,7 +1083,7 @@ class TestRecordsPathLoadsSelectionOnly:
         _seed_japan(c.db_path)
         _seed_versions(c.db_path)
         selected = c.query("ch0230_a.bundle", "japan-android")
-        real = c._query_platform
+        real = c._japan_records_named
         built = []
 
         def spy(f, platform):
@@ -1091,7 +1091,7 @@ class TestRecordsPathLoadsSelectionOnly:
             built.extend(records)
             return records
 
-        monkeypatch.setattr(c, "_query_platform", spy)
+        monkeypatch.setattr(c, "_japan_records_named", spy)
         packs_seen = {}
 
         def deliver(packs, *args):

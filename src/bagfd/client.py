@@ -57,7 +57,8 @@ from .database import (
 from .downloader import DownloadItem, PathLockManager, _hash_matches, download_files
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
-from .filter import AnyFilter, FileFilter, NameSet
+from .filter import FileFilter
+from .search import search_catalog
 from .models import (
     DownloadResult,
     FileInfo,
@@ -204,7 +205,7 @@ class BlueArchiveGameFilesDownloader:
         platform = self._validate_platform(platform, server=server)
         self._ensure_fresh(platform, background=update_background)
         f = FileFilter(pattern, filter_method, match_case)
-        return self._query_platform(f, platform)
+        return self._query_platform([f], platform)
 
     def get_latest_files(
         self,
@@ -334,12 +335,12 @@ class BlueArchiveGameFilesDownloader:
             if pattern_list is None:
                 assert isinstance(pattern, str)
                 f = FileFilter(pattern, filter_method, match_case)
-                matches = self._query_platform(f, target)
+                matches = self._query_platform([f], target)
                 self._guard_count(matches, max_files)
             else:
                 filters = [FileFilter(item, filter_method, match_case) for item in pattern_list]
                 # One pass over the catalog; only matches become FileInfo.
-                matches = self._query_platform(AnyFilter(filters), target)
+                matches = self._query_platform(filters, target)
                 is_japan = split_target(target)[0] is Server.JAPAN
 
                 def unique_file_count(file_matches: list[FileInfo]) -> int:
@@ -380,7 +381,7 @@ class BlueArchiveGameFilesDownloader:
                 ]
             else:
                 requested_names = {fi.name for fi in selected_files}
-                matches = self._query_platform(NameSet(requested_names), target)
+                matches = self._japan_records_named(requested_names, target)
                 catalog_names = {fi.name for fi in matches}
                 missing_records = [
                     fi for fi in selected_files if fi.name not in catalog_names
@@ -501,7 +502,7 @@ class BlueArchiveGameFilesDownloader:
         self._ensure_fresh(platform)
 
         f = FileFilter(pattern, filter_method, match_case)
-        matches = self._query_platform(f, platform)
+        matches = self._query_platform([f], platform)
         self._guard_count(matches, max_files)
 
         out = Path(output_dir)
@@ -790,31 +791,28 @@ class BlueArchiveGameFilesDownloader:
             hash_type=hash_type, hash_value=hash_value, size=size, pack=None,
         )
 
-    def _query_platform(
-        self, f: FileFilter | AnyFilter | NameSet, platform: str,
-    ) -> list[FileInfo]:
-        """Match ``f`` against the catalog rows for ``platform``."""
-        rows = get_game_files(self.db_path, get_table_name(platform))
+    def _query_platform(self, filters: list[FileFilter], platform: str) -> list[FileInfo]:
+        """Records of ``platform`` matching any of ``filters``, in catalog order."""
+        return search_catalog(self.db_path, platform, filters)
+
+    def _japan_records_named(self, names: set[str], platform: str) -> list[FileInfo]:
+        """Japan records whose name is exactly one of ``names``."""
         result: list[FileInfo] = []
-        target_server, _device = split_target(platform)
-        if target_server is Server.GLOBAL:
-            for row in rows:
-                if f.matches(row[0].split('/')[-1]):
-                    result.append(self._global_record(platform, row))
-        else:
-            for pack_name, url, hash_type, hash_value, pack_size, bundle_files in rows:
-                matched = [bf for bf in bundle_files if f.matches(bf)]
-                if not matched:
-                    continue
-                pack = PackInfo(
-                    name=pack_name, url=url, hash_type=hash_type,
-                    hash_value=hash_value, size=pack_size, files=bundle_files,
-                )
-                for bf in matched:
-                    result.append(FileInfo(
-                        name=bf, platform=platform, path=None, url=None,
-                        hash_type=None, hash_value=None, size=None, pack=pack,
-                    ))
+        for pack_name, url, hash_type, hash_value, pack_size, bundle_files in (
+            get_game_files(self.db_path, get_table_name(platform))
+        ):
+            matched = [bf for bf in bundle_files if bf in names]
+            if not matched:
+                continue
+            pack = PackInfo(
+                name=pack_name, url=url, hash_type=hash_type,
+                hash_value=hash_value, size=pack_size, files=bundle_files,
+            )
+            for bf in matched:
+                result.append(FileInfo(
+                    name=bf, platform=platform, path=None, url=None,
+                    hash_type=None, hash_value=None, size=None, pack=pack,
+                ))
         return result
 
     def _group_japan(self, matches: list[FileInfo]) -> dict[str, tuple[PackInfo, set[str]]]:
