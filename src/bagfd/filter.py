@@ -38,6 +38,13 @@ class FileFilter:
         # against FilterMethod members reliably.
         self.filter_method = FilterMethod(filter_method)
         self.match_case = match_case
+        # Globs are compiled once; matching runs over whole catalogs.
+        # fnmatchcase semantics: plain fnmatch folds case on Windows only.
+        self._glob: re.Pattern[str] | None = None
+        if self.filter_method == FilterMethod.GLOB:
+            self._glob = re.compile(
+                fnmatch.translate(pattern if match_case else pattern.lower())
+            )
 
     def matches(self, name: str) -> bool:
         """Return True if ``name`` matches this filter."""
@@ -47,9 +54,8 @@ class FileFilter:
             return bool(re.search(pattern, name, flags))
         if not self.match_case:
             name, pattern = name.lower(), pattern.lower()
-        if self.filter_method == FilterMethod.GLOB:
-            # fnmatchcase: plain fnmatch folds case on Windows only.
-            return fnmatch.fnmatchcase(name, pattern)
+        if self._glob is not None:
+            return self._glob.match(name) is not None
         elif self.filter_method == FilterMethod.STARTS_WITH:
             return name.startswith(pattern)
         elif self.filter_method == FilterMethod.ENDS_WITH:
@@ -69,3 +75,33 @@ class FileFilter:
         if any(c in pattern for c in ('^', '$', '\\', '+', '|', '(')):
             return FilterMethod.REGEX
         return FilterMethod.CONTAINS
+
+
+class AnyFilter:
+    """Match a name against any of several filters.
+
+    When every filter is a glob with the same case rule, they are combined into
+    one regular expression so each name is tested once. Otherwise the filters
+    are tried one by one (user regexes can't safely be joined).
+
+    Args:
+        filters: The filters to combine.
+    """
+
+    def __init__(self, filters: list[FileFilter]):
+        self._filters = list(filters)
+        self._combined: re.Pattern[str] | None = None
+        self._match_case = False
+        globs = [f._glob for f in self._filters]
+        case_rules = {f.match_case for f in self._filters}
+        if len(case_rules) == 1 and all(g is not None for g in globs):
+            self._combined = re.compile("|".join(g.pattern for g in globs))
+            self._match_case = case_rules.pop()
+
+    def matches(self, name: str) -> bool:
+        """Return True if ``name`` matches at least one filter."""
+        if self._combined is None:
+            return any(f.matches(name) for f in self._filters)
+        if not self._match_case:
+            name = name.lower()
+        return self._combined.match(name) is not None

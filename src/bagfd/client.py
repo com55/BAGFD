@@ -53,7 +53,7 @@ from .database import (
 from .downloader import DownloadItem, PathLockManager, download_files
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
-from .filter import FileFilter
+from .filter import AnyFilter, FileFilter
 from .models import (
     DownloadResult,
     FileInfo,
@@ -317,9 +317,8 @@ class BlueArchiveGameFilesDownloader:
                 self._guard_count(matches, max_files)
             else:
                 filters = [FileFilter(item, filter_method, match_case) for item in pattern_list]
-                all_files = self._query_platform(
-                    FileFilter("*", FilterMethod.GLOB), target,
-                )
+                # One pass over the catalog; only matches become FileInfo.
+                matches = self._query_platform(AnyFilter(filters), target)
                 is_japan = split_target(target)[0] is Server.JAPAN
 
                 def unique_file_count(file_matches: list[FileInfo]) -> int:
@@ -330,16 +329,12 @@ class BlueArchiveGameFilesDownloader:
                 if max_files_scope == "per_pattern" and max_files is not None:
                     for f in filters:
                         per_pattern_matches = [
-                            fi for fi in all_files if f.matches(fi.name)
+                            fi for fi in matches if f.matches(fi.name)
                         ]
                         count = unique_file_count(per_pattern_matches)
                         if count > max_files:
                             raise TooManyFilesError(count, max_files)
 
-                matches = [
-                    fi for fi in all_files
-                    if any(f.matches(fi.name) for f in filters)
-                ]
                 if max_files_scope == "total":
                     count = unique_file_count(matches)
                     if max_files is not None and count > max_files:
@@ -760,7 +755,7 @@ class BlueArchiveGameFilesDownloader:
         if cache_dir is not None:
             clear_cache_for_platform(Path(cache_dir), platform, self._file_locks)
 
-    def _query_platform(self, f: FileFilter, platform: str) -> list[FileInfo]:
+    def _query_platform(self, f: FileFilter | AnyFilter, platform: str) -> list[FileInfo]:
         """Match ``f`` against the catalog rows for ``platform``."""
         rows = get_game_files(self.db_path, get_table_name(platform))
         result: list[FileInfo] = []

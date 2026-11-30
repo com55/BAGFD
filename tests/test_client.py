@@ -806,6 +806,26 @@ class TestDownloadGuard:
         assert len(paths) == 2
         assert len(download.call_args.args[0]) == 2
 
+    def test_get_latest_files_pattern_list_builds_records_for_matches_only(
+        self, client_51, tmp_path, monkeypatch,
+    ):
+        real = client_51._query_platform
+        built = []
+
+        def spy(f, platform):
+            records = real(f, platform)
+            built.append(len(records))
+            return records
+
+        monkeypatch.setattr(client_51, "_query_platform", spy)
+        with patch('bagfd.client.download_files', side_effect=_fake_download):
+            client_51.get_latest_files(
+                ['f000.bundle', 'f001.bundle'], platform='global-android',
+                cache_dir=tmp_path / 'c', max_files_scope='per_pattern',
+            )
+
+        assert built == [2]
+
     def test_get_latest_files_pattern_list_deduplicates_overlapping_patterns(
         self, client_51, tmp_path,
     ):

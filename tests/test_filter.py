@@ -1,7 +1,9 @@
 """
 Unit tests for bagfd.filter — no network required.
 """
-from bagfd.filter import FileFilter
+import pytest
+
+from bagfd.filter import AnyFilter, FileFilter
 
 
 class TestFileFilterAutoDetect:
@@ -108,3 +110,48 @@ def _recase(method, pattern):
         'starts_with': 'IMAGE_cue',
         'ends_with': 'foo.BUNDLE',
     }[method]
+
+
+_NAMES = [
+    "assets-ch0230-textures_assets_all_1.bundle",
+    "assets-CH0230-meshes_assets_all_2.bundle",
+    "assets-ch0999-textures_assets_all_3.bundle",
+    "x[1].bundle",
+    "x1.bundle",
+    "a.b+c.bundle",
+    "multi\nline.bundle",
+    "ch0230.txt",
+]
+
+
+class TestAnyFilter:
+    @pytest.mark.parametrize("match_case", [False, True])
+    @pytest.mark.parametrize("patterns", [
+        ["*ch0230*.bundle"],
+        ["*ch0230*.bundle", "*CH0999*.bundle", "x?.bundle"],
+        ["x[1].bundle", "x[[]1].bundle", "a.b+c.*", "multi*.bundle"],
+        ["*0230*", "ch0999", "^assets-.*_3\\.bundle$"],
+    ])
+    def test_same_result_as_checking_each_filter(self, patterns, match_case):
+        filters = [FileFilter(p, match_case=match_case) for p in patterns]
+        combined = AnyFilter(filters)
+        assert [combined.matches(n) for n in _NAMES] == [
+            any(f.matches(n) for f in filters) for n in _NAMES
+        ]
+
+    def test_filters_with_different_case_rules_keep_their_own(self):
+        filters = [FileFilter("*CH0230*"), FileFilter("*CH0999*", match_case=True)]
+        combined = AnyFilter(filters)
+        assert combined.matches("a-ch0230.bundle")
+        assert not combined.matches("a-ch0999.bundle")
+
+    def test_glob_list_does_not_call_each_filter_per_name(self, monkeypatch):
+        filters = [FileFilter("*ch0230*"), FileFilter("*ch0999*")]
+        combined = AnyFilter(filters)
+
+        def fail(self, name):
+            raise AssertionError("per-filter loop used")
+
+        monkeypatch.setattr(FileFilter, "matches", fail)
+        assert combined.matches("a-ch0999.bundle")
+        assert not combined.matches("a-ch0001.bundle")
