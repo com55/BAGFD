@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 import threading
 import uuid
 import zipfile
@@ -71,6 +72,20 @@ from .zipmeta import discard_meta, file_matches, load_meta, meta_path, write_met
 logger = logging.getLogger(__name__)
 
 _ALL_PLATFORMS = SUPPORTED_TARGETS
+
+
+def _is_cached(path: Path, size: int | None, verify: VerifyMethod) -> bool:
+    """Whether ``path`` looks reusable: it exists and, unless ``verify=NONE``,
+    has ``size`` bytes. Nothing is hashed.
+    """
+    try:
+        # One stat: another client may delete the file at any moment.
+        info = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    return verify == VerifyMethod.NONE or info.st_size == size
 
 
 def _extract_member(zf: zipfile.ZipFile, member: str, target: Path) -> None:
@@ -423,8 +438,8 @@ class BlueArchiveGameFilesDownloader:
             return delivered
 
         # Japan: fetch zip packs into the shared zip cache, extract matches.
-        packs = self._group_japan(matches)
         zips_dir = self.zip_cache / target
+        packs = self._group_japan(matches, zips_dir, verify)
         delivered = self._get_japan_cached(
             packs, zips_dir, platform_cache, verify, workers, show_progress,
         )
@@ -515,8 +530,8 @@ class BlueArchiveGameFilesDownloader:
             ]
             delivered = download_files(items, self.session, workers, show_progress, verify=verify, force=True, locks=self._file_locks)
         else:
-            packs = self._group_japan(matches)
             zips_dir = self.zip_cache / platform
+            packs = self._group_japan(matches, zips_dir, verify)
             self._fetch_japan_zips(packs, zips_dir, verify, workers, show_progress)
             delivered = self._extract_japan(packs, zips_dir, out, with_path=with_path, overwrite=True)
 
@@ -586,8 +601,8 @@ class BlueArchiveGameFilesDownloader:
                 verify=verify, force=True, locks=self._file_locks,
             )
         else:
-            packs = self._group_japan(files)
             zips_dir = self.zip_cache / platform
+            packs = self._group_japan(files, zips_dir, verify)
             zip_root = zips_dir.resolve()
             for name in packs:
                 if not (zips_dir / name).resolve().is_relative_to(zip_root):
@@ -810,21 +825,45 @@ class BlueArchiveGameFilesDownloader:
         """Records of ``platform`` matching any of ``filters``, in catalog order."""
         return search_catalog(self.db_path, platform, filters, limit)
 
-    def _group_japan(self, matches: list[FileInfo]) -> dict[str, tuple[PackInfo, set[str]]]:
+    def _group_japan(
+        self,
+        matches: list[FileInfo],
+        zips_dir: Path | None = None,
+        verify: VerifyMethod = VerifyMethod.HASH,
+    ) -> dict[str, tuple[PackInfo, set[str]]]:
         """Group matched Japan files by the single pack to fetch each from.
 
         The same bundle can appear in several packs (e.g. a FullPatch and an
         UpdatePatch). Since the filename embeds a content hash, identical names
         mean identical bytes — so each bundle is assigned to exactly one pack,
-        preferring the smallest pack that contains it. This avoids downloading a
-        large pack for a file already covered by a small one, and prevents
-        duplicate paths in the result.
+        which prevents duplicate paths in the result. With ``verify=HASH``, a
+        pack already in ``zips_dir`` is preferred. Otherwise, and among cached
+        packs, the smallest wins, which avoids downloading a large pack for a
+        file covered by a small one. ``SIZE`` and ``NONE`` never prefer cached
+        packs: they don't check a pack's content, and a broken pack without
+        metadata could not be replaced.
 
         Returns a map of ``pack_name -> (PackInfo, {matched member names})``.
         """
+        prefer_cached = zips_dir is not None and verify == VerifyMethod.HASH
+        zip_root = zips_dir.resolve() if prefer_cached else None
+        cached: dict[str, bool] = {}
+
+        def needs_download(fi: FileInfo) -> bool:
+            if not prefer_cached:
+                return True
+            name = fi.pack.name
+            if name not in cached:
+                path = zips_dir / name
+                # A name escaping the cache is never looked at on disk.
+                cached[name] = path.resolve().is_relative_to(zip_root) and _is_cached(
+                    path, fi.pack.size, verify,
+                )
+            return not cached[name]
+
         packs: dict[str, tuple[PackInfo, set[str]]] = {}
         seen: set[str] = set()
-        for fi in sorted(matches, key=lambda f: f.pack.size):
+        for fi in sorted(matches, key=lambda f: (needs_download(f), f.pack.size)):
             if fi.name in seen:
                 continue
             seen.add(fi.name)
