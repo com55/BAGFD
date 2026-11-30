@@ -28,6 +28,7 @@ from bagfd.database import (
 )
 from bagfd.cli import _fi_dict
 from bagfd.enums import FilterMethod, Platform, Server, VerifyMethod
+from bagfd.filter import FileFilter
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1143,126 @@ class TestRecordsPathLoadsSelectionOnly:
 
         assert built == ["ch0230_a.bundle"] * len(selected)
         assert list(packs_seen.values()) == [{"ch0230_a.bundle"}]
+
+
+# ---------------------------------------------------------------------------
+# query() with several patterns
+# ---------------------------------------------------------------------------
+
+class TestBatchQuery:
+    TARGET = "global-android"
+    PATHS = [
+        "D/ch0231-meshes.bundle", "A/ch0230-textures.bundle",
+        "C/CH0230-meshes.bundle", "B/other.bundle",
+    ]
+
+    @pytest.fixture
+    def catalog(self, tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(c.db_path, get_table_name(self.TARGET), [
+            (path, f"https://cdn/{i}", "md5", "x", 1, None)
+            for i, path in enumerate(self.PATHS)
+        ])
+        _seed_versions(c.db_path)
+        return c
+
+    def test_string_list_is_the_union_once_in_catalog_order(self, catalog):
+        patterns = ["*meshes*", "ch0230", "*ch0230-t*"]
+
+        found = [r.path for r in catalog.query(patterns, self.TARGET)]
+
+        singles = {r.path for p in patterns for r in catalog.query(p, self.TARGET)}
+        assert found == [path for path in self.PATHS if path in singles]
+        assert len(found) == len(set(found)) == 3
+
+    def test_string_list_shares_filter_method_and_case_rule(self, catalog):
+        found = catalog.query(
+            ["CH0230", "ch0231"], self.TARGET,
+            filter_method=FilterMethod.STARTS_WITH, match_case=True,
+        )
+
+        assert [r.path for r in found] == [
+            "D/ch0231-meshes.bundle", "C/CH0230-meshes.bundle"]
+
+    def test_auto_method_is_detected_per_pattern(self, catalog):
+        # "^oth" is a regex, "*textures*" a glob, "0231" a substring.
+        found = catalog.query(["^oth", "*textures*", "0231"], self.TARGET)
+
+        assert [r.path for r in found] == [
+            "D/ch0231-meshes.bundle", "A/ch0230-textures.bundle", "B/other.bundle"]
+
+    def test_file_filters_keep_their_own_rules(self, catalog):
+        found = catalog.query([
+            FileFilter("CH0230", match_case=True),
+            FileFilter("OTHER", FilterMethod.STARTS_WITH),
+        ], self.TARGET)
+
+        assert [r.path for r in found] == ["C/CH0230-meshes.bundle", "B/other.bundle"]
+
+    @pytest.mark.parametrize("conflict", [
+        {"filter_method": FilterMethod.REGEX}, {"match_case": True},
+    ])
+    def test_file_filters_reject_conflicting_arguments(self, catalog, conflict):
+        with pytest.raises(ValueError, match="FileFilter"):
+            catalog.query([FileFilter("other")], self.TARGET, **conflict)
+
+    def test_file_filters_accept_the_default_arguments(self, catalog):
+        found = catalog.query(
+            [FileFilter("other")], self.TARGET,
+            filter_method="auto", match_case=False,
+        )
+
+        assert [r.path for r in found] == ["B/other.bundle"]
+
+    def test_single_string_behaves_as_before(self, catalog):
+        assert [r.path for r in catalog.query("ch0230", self.TARGET)] == [
+            "A/ch0230-textures.bundle", "C/CH0230-meshes.bundle"]
+
+    def test_works_with_the_split_server_and_platform_form(self, catalog):
+        found = catalog.query(["other"], "android", server="global")
+
+        assert [r.path for r in found] == ["B/other.bundle"]
+
+    def test_empty_list_returns_nothing_without_any_work(self, catalog, monkeypatch):
+        def fail(*args, **kwargs):
+            raise AssertionError("catalog refreshed")
+
+        monkeypatch.setattr(catalog, "_ensure_fresh", fail)
+
+        assert catalog.query([], "not-a-platform") == []
+
+    @pytest.mark.parametrize("pattern,kwargs,error", [
+        (["a", FileFilter("b")], {}, TypeError),
+        (["a", 1], {}, TypeError),
+        (123, {}, TypeError),
+        (("a",), {}, TypeError),
+        (None, {}, TypeError),
+        ("a", {"filter_method": "nonsense"}, ValueError),
+        (["a"], {"filter_method": "nonsense"}, ValueError),
+        ([FileFilter("a")], {"match_case": True}, ValueError),
+    ])
+    @pytest.mark.parametrize("background", [False, True])
+    def test_bad_arguments_fail_before_any_refresh(
+        self, catalog, monkeypatch, pattern, kwargs, error, background,
+    ):
+        refreshed = []
+        monkeypatch.setattr(
+            catalog, "_ensure_fresh", lambda *a, **k: refreshed.append(a))
+
+        with pytest.raises(error):
+            catalog.query(pattern, self.TARGET, update_background=background, **kwargs)
+
+        assert refreshed == []
+
+    def test_japan_records_from_one_pack_come_once(self, tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        _seed_japan(c.db_path)
+        _seed_versions(c.db_path)
+
+        found = c.query(["ch0230", "ch0230_a*", "*_001*"], "japan-android")
+
+        assert [r.name for r in found] == [
+            "ch0230_a.bundle", "ch0230_b.bundle", "Image_CueSheet_001.bundle"]
 
 
 # ---------------------------------------------------------------------------

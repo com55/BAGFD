@@ -167,7 +167,7 @@ class BlueArchiveGameFilesDownloader:
 
     def query(
         self,
-        pattern: str,
+        pattern: str | list[str] | list[FileFilter],
         platform: Platform | str,
         filter_method: FilterMethod = FilterMethod.AUTO,
         update_background: bool = False,
@@ -177,17 +177,21 @@ class BlueArchiveGameFilesDownloader:
     ) -> list[FileInfo]:
         """Search the catalog for files matching ``pattern`` on one target.
 
-        Refreshes the catalog if stale, then returns metadata only — nothing is
+        Several patterns can be searched in one call, which reads the catalog
+        once instead of once per pattern. Refreshes the catalog if stale, then returns metadata only — nothing is
         downloaded.
 
         Args:
-            pattern: Filename pattern.
+            pattern: A filename pattern, a list of patterns, or a list of
+                `bagfd.filter.FileFilter` objects. A file is returned if any
+                one of them matches it.
             platform: A legacy target, or a device platform when ``server`` is
                 supplied (``all`` is not accepted).
             server: Optional server for the split server/platform form.
-            filter_method: Matching strategy (see `FilterMethod`).
+            filter_method: Matching strategy (see `FilterMethod`) for string
+                patterns; ``AUTO`` is detected for each pattern on its own.
             match_case: If True, letter case must match exactly (default
-                False: case is ignored).
+                False: case is ignored). Applies to string patterns.
             update_background: If True, a due catalog refresh is kicked off on
                 a daemon thread instead of blocking this call. The query then
                 runs against whatever is currently in the catalog — possibly
@@ -196,15 +200,25 @@ class BlueArchiveGameFilesDownloader:
                 redundant calls while one is in flight are skipped.
 
         Returns:
-            A `FileInfo` per matching bundle file.
+            One flat list with a `FileInfo` per matching bundle file, in catalog
+            order. A file matched by several patterns appears once. An empty
+            pattern list returns ``[]`` without checking the target or the
+            catalog.
 
         Raises:
-            ValueError: If the selected server/platform target is invalid.
+            ValueError: If the selected server/platform target or
+                ``filter_method`` is invalid, or ``filter_method`` /
+                ``match_case`` are given with `FileFilter` objects, which carry
+                their own.
+            TypeError: If ``pattern`` is not a string, a list of strings or a
+                list of `FileFilter` objects.
         """
+        if isinstance(pattern, list) and not pattern:
+            return []
+        filters = self._query_filters(pattern, filter_method, match_case)
         platform = self._validate_platform(platform, server=server)
         self._ensure_fresh(platform, background=update_background)
-        f = FileFilter(pattern, filter_method, match_case)
-        return self._query_platform([f], platform)
+        return self._query_platform(filters, platform)
 
     def get_latest_files(
         self,
@@ -765,6 +779,29 @@ class BlueArchiveGameFilesDownloader:
         return FileInfo(
             name=path.split('/')[-1], platform=platform, path=path, url=url,
             hash_type=hash_type, hash_value=hash_value, size=size, pack=None,
+        )
+
+    @staticmethod
+    def _query_filters(
+        pattern: str | list[str] | list[FileFilter],
+        filter_method: FilterMethod,
+        match_case: bool,
+    ) -> list[FileFilter]:
+        """The filters `query()` searches with, validating its arguments."""
+        if isinstance(pattern, str):
+            return [FileFilter(pattern, filter_method, match_case)]
+        if isinstance(pattern, list):
+            if all(isinstance(item, str) for item in pattern):
+                return [FileFilter(item, filter_method, match_case) for item in pattern]
+            if all(isinstance(item, FileFilter) for item in pattern):
+                if filter_method != FilterMethod.AUTO or match_case:
+                    raise ValueError(
+                        "filter_method and match_case can't be combined with "
+                        "FileFilter objects; set them on each FileFilter"
+                    )
+                return list(pattern)
+        raise TypeError(
+            "pattern must be a string, a list of strings, or a list of FileFilter objects"
         )
 
     def _query_platform(
