@@ -13,7 +13,8 @@ import bagfd.search
 from bagfd.database import get_game_files, init_database, save_game_files
 from bagfd.enums import FilterMethod as M
 from bagfd.filter import FileFilter
-from bagfd.search import prefilter, search_catalog
+from bagfd.models import TooManyFilesError
+from bagfd.search import FileLimit, find_japan_names, prefilter, search_catalog
 
 NAMES = [
     "assets-ch0230-textures_all_1.bundle",
@@ -320,3 +321,188 @@ def test_a_refresh_during_a_search_is_not_seen(tmp_path, monkeypatch, target, fi
         old = {row[0]: row[5] for row in _japan_rows(names, "old")}
         assert all(r.pack.files == old[r.pack.name] for r in records)
     assert {row[3] for row in get_game_files(db_path, table)} == {"new"}
+
+
+# ---------------------------------------------------------------------------
+# File limits
+# ---------------------------------------------------------------------------
+
+def _catalog(tmp_path, target, rows):
+    db_path = tmp_path / "limits.db"
+    init_database(db_path)
+    save_game_files(db_path, target.replace("-", "_"), rows)
+    return db_path
+
+
+def _two_pack_rows():
+    """``dup`` sits in two packs; ``a1``..``a3`` and ``b1`` are unique."""
+    return [
+        ("P1.zip", "u1", "crc32", "1", 1, ["a1", "a2", "dup"]),
+        ("P2.zip", "u2", "crc32", "2", 2, ["a3", "b1", "dup"]),
+    ]
+
+
+@pytest.mark.parametrize("scope,pattern,count", [
+    ("rows", "dup", 2),   # every row counts, even the same name twice
+    ("total", "dup", 1),  # Japan counts unique names
+    ("per_pattern", "dup", 1),
+    ("rows", "a*", 3),
+])
+def test_japan_counting_rules(tmp_path, scope, pattern, count):
+    db_path = _catalog(tmp_path, JAPAN, _two_pack_rows())
+    filters = [FileFilter(pattern)]
+
+    assert search_catalog(db_path, JAPAN, filters, FileLimit(count, scope))
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db_path, JAPAN, filters, FileLimit(count - 1, scope))
+    assert (caught.value.count, caught.value.limit) == (count, count - 1)
+
+
+@pytest.mark.parametrize("scope", ["rows", "total", "per_pattern"])
+def test_global_counts_rows_even_for_equal_names(tmp_path, scope):
+    db_path = _catalog(tmp_path, GLOBAL, [
+        (f"{d}/same.bundle", "u", "md5", "x", 1, None) for d in "ABC"
+    ])
+
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db_path, GLOBAL, [FileFilter("same.bundle")], FileLimit(2, scope))
+    assert caught.value.count == 3
+
+
+def test_per_pattern_limit_applies_to_each_pattern_alone(tmp_path):
+    db_path = _catalog(tmp_path, JAPAN, _two_pack_rows())
+    filters = [FileFilter("a*"), FileFilter("b*"), FileFilter("dup")]
+
+    found = search_catalog(db_path, JAPAN, filters, FileLimit(3, "per_pattern"))
+
+    assert len(found) == 6
+
+
+@pytest.mark.parametrize("target", [GLOBAL, JAPAN])
+def test_error_reports_the_first_exceeding_pattern_in_given_order(tmp_path, target):
+    # The later pattern's rows come first in the catalog, so it exceeds first
+    # during the scan; the earlier pattern must still be the one reported.
+    names = [f"late{i}" for i in range(9)] + [f"early{i}" for i in range(5)]
+    rows = (
+        [(f"D/{n}", "u", "md5", "x", 1, None) for n in names] if target == GLOBAL
+        else [("P.zip", "u", "crc32", "1", 1, names)]
+    )
+    db_path = _catalog(tmp_path, target, rows)
+
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db_path, target,
+                       [FileFilter("early*"), FileFilter("late*")],
+                       FileLimit(2, "per_pattern"))
+
+    assert caught.value.count == 5  # the full count, not max_files + 1
+
+
+@pytest.mark.parametrize("target", [GLOBAL, JAPAN])
+def test_total_over_many_overlapping_chunks_counts_each_file_once(tmp_path, target):
+    names = [f"f{i:03d}" for i in range(60)]
+    rows = (
+        [(f"D/{n}", "u", "md5", "x", 1, None) for n in names] if target == GLOBAL
+        else [("P.zip", "u", "crc32", "1", 1, names), ("Q.zip", "u", "crc32", "2", 1, names)]
+    )
+    db_path = _catalog(tmp_path, target, rows)
+    filters = [FileFilter(f"*{i % 60:03d}*") for i in range(250)]
+
+    assert search_catalog(db_path, target, filters, FileLimit(60, "total"))
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db_path, target, filters, FileLimit(59, "total"))
+    assert caught.value.count == 60
+
+
+@pytest.mark.parametrize("scope", ["rows", "total", "per_pattern"])
+def test_negative_limit_raises_even_without_matches(db, scope):
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db, GLOBAL, [FileFilter("no-such-file")], FileLimit(-1, scope))
+    assert caught.value.count == 0
+
+
+@pytest.mark.parametrize("scope", ["rows", "total", "per_pattern"])
+def test_exceeding_the_limit_builds_no_records(tmp_path, monkeypatch, scope):
+    db_path = _catalog(tmp_path, GLOBAL, _global_rows([f"f{i:04d}" for i in range(5000)]))
+
+    def fail(**kwargs):
+        raise AssertionError("a record was built")
+
+    monkeypatch.setattr("bagfd.search.FileInfo", fail)
+
+    with pytest.raises(TooManyFilesError) as caught:
+        search_catalog(db_path, GLOBAL, [FileFilter("*")], FileLimit(50, scope))
+    assert caught.value.count == 5000
+
+
+# ---------------------------------------------------------------------------
+# find_japan_names
+# ---------------------------------------------------------------------------
+
+def test_names_are_matched_exactly_and_returned_in_catalog_order(tmp_path):
+    db_path = _catalog(tmp_path, JAPAN, [
+        ("Z.zip", "u1", "crc32", "1", 1, ["Same", "other", "dup"]),
+        ("A.zip", "u2", "crc32", "2", 2, ["same", "dup", "dup"]),
+    ])
+
+    found = find_japan_names(db_path, JAPAN, {"dup", "same", "missing", "bad\ud800"})
+
+    assert _keys(found, JAPAN) == [
+        ("dup", "Z.zip"), ("same", "A.zip"), ("dup", "A.zip"), ("dup", "A.zip")]
+    assert found[1].pack is found[2].pack
+    assert found[1].pack.files == ["same", "dup", "dup"]
+
+
+def test_no_names_finds_nothing(db):
+    assert find_japan_names(db, JAPAN, set()) == []
+
+
+def test_name_lookup_uses_the_index_and_fits_old_sqlite_limits(tmp_path, monkeypatch):
+    names = [f"f{i:04d}" for i in range(1500)]
+    db_path = _catalog(tmp_path, JAPAN, [("P.zip", "u", "crc32", "1", 1, names)])
+    real = bagfd.search._connect
+    plans = []
+
+    def limited(path):
+        conn = real(path)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        conn.set_trace_callback(plans.append)
+        return conn
+
+    monkeypatch.setattr("bagfd.search._connect", limited)
+
+    assert [r.name for r in find_japan_names(db_path, JAPAN, set(names))] == names
+    lookups = [sql for sql in plans if "filename_lc IN" in sql]
+    assert len(lookups) >= 2
+    conn = sqlite3.connect(db_path)
+    plan = " ".join(row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + lookups[0]))
+    conn.close()
+    assert "USING INDEX" in plan, plan
+
+
+def test_a_refresh_during_a_name_lookup_is_not_seen(tmp_path, monkeypatch):
+    names = [f"f{i:04d}" for i in range(1200)]
+    db_path = _catalog(tmp_path, JAPAN, [("P.zip", "u", "crc32", "old", 1, names)])
+    real = bagfd.search._connect
+    selects = []
+
+    class Connection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, *args):
+            if sql.lstrip().upper().startswith("SELECT"):
+                selects.append(sql)
+                if len(selects) == 2:
+                    save_game_files(db_path, "japan_android", [
+                        ("P.zip", "u", "crc32", "new", 1, names[:3])])
+            return self.conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    monkeypatch.setattr("bagfd.search._connect", lambda path: Connection(real(path)))
+
+    found = find_japan_names(db_path, JAPAN, set(names))
+
+    assert len(found) == 1200 and found[0].pack.hash_value == "old"
+    assert found[0].pack.files == names

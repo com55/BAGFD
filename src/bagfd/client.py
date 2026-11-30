@@ -47,7 +47,6 @@ from .database import (
     clear_cache_for_platform,
     clear_platform_db,
     get_file_hashes,
-    get_game_files,
     get_game_files_by_path,
     get_revision,
     get_table_name,
@@ -58,7 +57,7 @@ from .downloader import DownloadItem, PathLockManager, _hash_matches, download_f
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
 from .filter import FileFilter
-from .search import search_catalog
+from .search import FileLimit, find_japan_names, search_catalog
 from .models import (
     DownloadResult,
     FileInfo,
@@ -335,32 +334,14 @@ class BlueArchiveGameFilesDownloader:
             if pattern_list is None:
                 assert isinstance(pattern, str)
                 f = FileFilter(pattern, filter_method, match_case)
-                matches = self._query_platform([f], target)
-                self._guard_count(matches, max_files)
+                limit = None if max_files is None else FileLimit(max_files, "rows")
+                matches = self._query_platform([f], target, limit)
             else:
                 filters = [FileFilter(item, filter_method, match_case) for item in pattern_list]
-                # One pass over the catalog; only matches become FileInfo.
-                matches = self._query_platform(filters, target)
-                is_japan = split_target(target)[0] is Server.JAPAN
-
-                def unique_file_count(file_matches: list[FileInfo]) -> int:
-                    if is_japan:
-                        return len({fi.name for fi in file_matches})
-                    return len(file_matches)
-
-                if max_files_scope == "per_pattern" and max_files is not None:
-                    for f in filters:
-                        per_pattern_matches = [
-                            fi for fi in matches if f.matches(fi.name)
-                        ]
-                        count = unique_file_count(per_pattern_matches)
-                        if count > max_files:
-                            raise TooManyFilesError(count, max_files)
-
-                if max_files_scope == "total":
-                    count = unique_file_count(matches)
-                    if max_files is not None and count > max_files:
-                        raise TooManyFilesError(count, max_files)
+                limit = (
+                    None if max_files is None else FileLimit(max_files, max_files_scope)
+                )
+                matches = self._query_platform(filters, target, limit)
         else:
             # Load only what was selected, not the whole catalog.
             if split_target(target)[0] is Server.GLOBAL:
@@ -381,7 +362,7 @@ class BlueArchiveGameFilesDownloader:
                 ]
             else:
                 requested_names = {fi.name for fi in selected_files}
-                matches = self._japan_records_named(requested_names, target)
+                matches = find_japan_names(self.db_path, target, requested_names)
                 catalog_names = {fi.name for fi in matches}
                 missing_records = [
                     fi for fi in selected_files if fi.name not in catalog_names
@@ -502,8 +483,8 @@ class BlueArchiveGameFilesDownloader:
         self._ensure_fresh(platform)
 
         f = FileFilter(pattern, filter_method, match_case)
-        matches = self._query_platform([f], platform)
-        self._guard_count(matches, max_files)
+        limit = None if max_files is None else FileLimit(max_files, "rows")
+        matches = self._query_platform([f], platform, limit)
 
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -693,11 +674,6 @@ class BlueArchiveGameFilesDownloader:
         """Expand and validate one bulk server/platform selection."""
         return resolve_targets(platform, server=server)
 
-    def _guard_count(self, matches: list, max_files: int | None) -> None:
-        """Raise `TooManyFilesError` if ``matches`` exceeds ``max_files``."""
-        if max_files is not None and len(matches) > max_files:
-            raise TooManyFilesError(len(matches), max_files)
-
     def _fetch_platform(self, platform: str, force: bool) -> bool:
         """Refresh one validated target and report whether its catalog changed."""
         target_server, _device = split_target(platform)
@@ -791,29 +767,11 @@ class BlueArchiveGameFilesDownloader:
             hash_type=hash_type, hash_value=hash_value, size=size, pack=None,
         )
 
-    def _query_platform(self, filters: list[FileFilter], platform: str) -> list[FileInfo]:
+    def _query_platform(
+        self, filters: list[FileFilter], platform: str, limit: FileLimit | None = None,
+    ) -> list[FileInfo]:
         """Records of ``platform`` matching any of ``filters``, in catalog order."""
-        return search_catalog(self.db_path, platform, filters)
-
-    def _japan_records_named(self, names: set[str], platform: str) -> list[FileInfo]:
-        """Japan records whose name is exactly one of ``names``."""
-        result: list[FileInfo] = []
-        for pack_name, url, hash_type, hash_value, pack_size, bundle_files in (
-            get_game_files(self.db_path, get_table_name(platform))
-        ):
-            matched = [bf for bf in bundle_files if bf in names]
-            if not matched:
-                continue
-            pack = PackInfo(
-                name=pack_name, url=url, hash_type=hash_type,
-                hash_value=hash_value, size=pack_size, files=bundle_files,
-            )
-            for bf in matched:
-                result.append(FileInfo(
-                    name=bf, platform=platform, path=None, url=None,
-                    hash_type=None, hash_value=None, size=None, pack=pack,
-                ))
-        return result
+        return search_catalog(self.db_path, platform, filters, limit)
 
     def _group_japan(self, matches: list[FileInfo]) -> dict[str, tuple[PackInfo, set[str]]]:
         """Group matched Japan files by the single pack to fetch each from.

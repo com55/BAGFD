@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import bagfd.database
+import bagfd.search
 from bagfd import (
     BlueArchiveGameFilesDownloader,
     FileInfo,
@@ -861,8 +862,8 @@ class TestDownloadGuard:
         real = client_51._query_platform
         built = []
 
-        def spy(f, platform):
-            records = real(f, platform)
+        def spy(*args, **kwargs):
+            records = real(*args, **kwargs)
             built.append(len(records))
             return records
 
@@ -874,6 +875,37 @@ class TestDownloadGuard:
             )
 
         assert built == [2]
+
+    @staticmethod
+    def _duplicate_name_client(tmp_path):
+        c = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(c.db_path, get_table_name("japan-android"), [
+            ("P1.zip", "https://jp/P1.zip", "crc32", "1", 1, ["dup.bundle"]),
+            ("P2.zip", "https://jp/P2.zip", "crc32", "2", 2, ["dup.bundle"]),
+        ])
+        _seed_versions(c.db_path)
+        return c
+
+    @pytest.mark.parametrize("call", ["get_latest_files", "download"])
+    def test_single_pattern_counts_every_japan_row(self, tmp_path, call):
+        c = self._duplicate_name_client(tmp_path)
+        extra = {"output_dir": tmp_path / "out"} if call == "download" else {}
+
+        with pytest.raises(TooManyFilesError) as exc:
+            getattr(c, call)("dup.bundle", "japan-android", max_files=1, **extra)
+
+        assert exc.value.count == 2
+
+    @pytest.mark.parametrize("scope", ["total", "per_pattern"])
+    def test_pattern_list_counts_unique_japan_names(self, tmp_path, monkeypatch, scope):
+        c = self._duplicate_name_client(tmp_path)
+        monkeypatch.setattr(
+            c, "_get_japan_cached", lambda *args: [tmp_path / "dup.bundle"])
+
+        paths = c.get_latest_files(
+            ["dup.bundle"], "japan-android", max_files=1, max_files_scope=scope)
+
+        assert paths == [tmp_path / "dup.bundle"]
 
     def test_get_latest_files_pattern_list_deduplicates_overlapping_patterns(
         self, client_51, tmp_path,
@@ -914,10 +946,11 @@ class TestRecordsPathLoadsSelectionOnly:
         c = self._global_client(tmp_path, ["A/one.bundle", "B/one.bundle", "A/two.bundle"])
         selected = [r for r in c.query("one", "global-android") if r.path == "A/one.bundle"]
 
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise AssertionError("whole catalog loaded")
 
-        monkeypatch.setattr("bagfd.client.get_game_files", fail)
+        monkeypatch.setattr("bagfd.database._stored_catalog_rows", fail)
+        monkeypatch.setattr("bagfd.client.search_catalog", fail)
 
         assert self._delivered(c, selected, tmp_path) == ["A/one.bundle"]
 
@@ -1083,15 +1116,20 @@ class TestRecordsPathLoadsSelectionOnly:
         _seed_japan(c.db_path)
         _seed_versions(c.db_path)
         selected = c.query("ch0230_a.bundle", "japan-android")
-        real = c._japan_records_named
+
+        def fail(*args, **kwargs):
+            raise AssertionError("whole catalog loaded")
+
+        monkeypatch.setattr("bagfd.database._stored_catalog_rows", fail)
+        monkeypatch.setattr("bagfd.client.search_catalog", fail)
         built = []
+        real = bagfd.search.FileInfo
 
-        def spy(f, platform):
-            records = real(f, platform)
-            built.extend(records)
-            return records
+        def spy(**kwargs):
+            built.append(kwargs["name"])
+            return real(**kwargs)
 
-        monkeypatch.setattr(c, "_japan_records_named", spy)
+        monkeypatch.setattr("bagfd.search.FileInfo", spy)
         packs_seen = {}
 
         def deliver(packs, *args):
@@ -1102,7 +1140,7 @@ class TestRecordsPathLoadsSelectionOnly:
 
         c.get_latest_files(selected)
 
-        assert [r.name for r in built] == ["ch0230_a.bundle"] * len(selected)
+        assert built == ["ch0230_a.bundle"] * len(selected)
         assert list(packs_seen.values()) == [{"ch0230_a.bundle"}]
 
 

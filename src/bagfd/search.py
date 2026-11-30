@@ -4,18 +4,22 @@ The SQL condition built for a filter only has to keep every name the filter
 could accept; it may keep more. Whether a name matches is always answered by
 `FileFilter`, so matching behaves the same however the candidates were found.
 A search reads inside one read transaction and builds records only for hits.
+A `FileLimit` is counted while candidates are scanned and enforced before any
+record is built.
 """
 from __future__ import annotations
 
 import re
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .database import JAPAN_TABLE_NAMES, _connect, get_table_name
 from .enums import FilterMethod
 from .filter import AnyFilter, FileFilter
-from .models import FileInfo, PackInfo
+from .models import FileInfo, PackInfo, TooManyFilesError
 
 # Conditions per statement. An OR chain of about 1000 terms exceeds SQLite's
 # expression depth limit. A condition binds at most two parameters, so this also
@@ -102,18 +106,96 @@ def _conditions(filters: list[FileFilter]) -> Iterator[tuple[str, list[str]]]:
         yield " WHERE " + " OR ".join(terms), params
 
 
-def _find_keys(conn: sqlite3.Connection, source: str, key_columns: str,
-               filters: list[FileFilter]) -> dict[tuple, str]:
-    """``{row key: filename}`` of every row in ``source`` any filter accepts."""
+@dataclass(frozen=True)
+class FileLimit:
+    """How many files a search may find before it raises `TooManyFilesError`.
+
+    Attributes:
+        max_files: The most allowed.
+        scope: What is counted. ``"rows"``: every matching catalog row.
+            ``"total"``: the combined result; for Japan, unique names.
+            ``"per_pattern"``: each filter on its own, counted like ``"total"``.
+    """
+
+    max_files: int
+    scope: Literal["rows", "total", "per_pattern"]
+
+
+def _matching_rows(conn: sqlite3.Connection, source: str, key_columns: str,
+                   filters: list[FileFilter]) -> Iterator[tuple[tuple, str]]:
+    """Yield ``(row key, filename)`` for rows in ``source`` any filter accepts.
+
+    The cursor is iterated, never collected. A row can be yielded once per
+    candidate statement that selects it.
+    """
     judge = AnyFilter(filters)
     width = len(key_columns.split(","))
-    hits: dict[tuple, str] = {}
     for where, params in _conditions(filters):
-        # Iterate the cursor: candidates are never collected into a list.
         for row in conn.execute(f"SELECT {key_columns}, filename FROM {source}{where}", params):
-            key = row[:width]
-            if key not in hits and judge.matches(row[width]):
-                hits[key] = row[width]
+            if judge.matches(row[width]):
+                yield row[:width], row[width]
+
+
+def _exact_count(conn: sqlite3.Connection, source: str, key_columns: str,
+                 filters: list[FileFilter], by_name: bool) -> int:
+    """Count every match; only used to report a limit that was exceeded."""
+    if len(filters) > _MAX_TERMS:
+        # Several statements could return a row twice; one full scan can't.
+        judge = AnyFilter(filters)
+        rows = (
+            name for (name,) in conn.execute(f"SELECT filename FROM {source}")
+            if judge.matches(name)
+        )
+    else:
+        rows = (name for _key, name in _matching_rows(conn, source, key_columns, filters))
+    if by_name:
+        return len(set(rows))
+    return sum(1 for _ in rows)
+
+
+def _find_keys(conn: sqlite3.Connection, source: str, key_columns: str,
+               filters: list[FileFilter], limit: FileLimit | None,
+               japan: bool) -> dict[tuple, str]:
+    """``{row key: filename}`` of every row any filter accepts.
+
+    Raises:
+        TooManyFilesError: If the matches exceed ``limit``.
+    """
+    hits: dict[tuple, str] = {}
+    if limit is None:
+        for key, name in _matching_rows(conn, source, key_columns, filters):
+            hits[key] = name
+        return hits
+
+    per_pattern = limit.scope == "per_pattern"
+    # Japan counts unique names, except for a single pattern counted by rows.
+    by_name = japan and limit.scope != "rows"
+    cap = max(limit.max_files + 1, 0)
+    # One set of counted units per limit being enforced. A set stops growing
+    # just past the limit, and a repeated row doesn't change it.
+    counted: list[set] = [set() for _ in (filters if per_pattern else [None])]
+    exceeded = False
+    for key, name in _matching_rows(conn, source, key_columns, filters):
+        if key in hits:
+            continue
+        unit = name if by_name else key
+        for index, units in enumerate(counted):
+            if len(units) < cap and (not per_pattern or filters[index].matches(name)):
+                units.add(unit)
+                if len(units) > limit.max_files:
+                    exceeded = True
+        if exceeded:
+            hits.clear()  # The search will raise; don't keep collecting.
+        else:
+            hits[key] = name
+
+    for index, units in enumerate(counted):
+        if len(units) > limit.max_files:
+            wanted = [filters[index]] if per_pattern else filters
+            raise TooManyFilesError(
+                _exact_count(conn, source, key_columns, wanted, by_name),
+                limit.max_files,
+            )
     return hits
 
 
@@ -166,7 +248,10 @@ def _japan_records(conn: sqlite3.Connection, target: str, table: str,
     ]
 
 
-def search_catalog(db_path: Path, target: str, filters: list[FileFilter]) -> list[FileInfo]:
+def search_catalog(
+    db_path: Path, target: str, filters: list[FileFilter],
+    limit: FileLimit | None = None,
+) -> list[FileInfo]:
     """Records of ``target`` matching at least one filter.
 
     Each catalog row appears once however many filters accept it, in stored
@@ -176,6 +261,12 @@ def search_catalog(db_path: Path, target: str, filters: list[FileFilter]) -> lis
         db_path: Catalog database.
         target: Composite target such as ``global-android``.
         filters: Filters to match against file names.
+        limit: Optional cap on how many files may be found.
+
+    Raises:
+        TooManyFilesError: If the matches exceed ``limit``. With
+            ``per_pattern`` it describes the first filter, in the order given,
+            that is over. No record is built in that case.
     """
     if not filters:
         return []
@@ -187,10 +278,43 @@ def search_catalog(db_path: Path, target: str, filters: list[FileFilter]) -> lis
         # a refresh commits meanwhile.
         conn.execute("BEGIN")
         source = f"{table}_bundles" if japan else f"{table}_files"
-        names = _find_keys(conn, source, "pack_id, position" if japan else "rowid", filters)
+        names = _find_keys(
+            conn, source, "pack_id, position" if japan else "rowid", filters,
+            limit, japan,
+        )
         keys = sorted(names)
         if japan:
             return _japan_records(conn, target, table, keys, names)
         return _global_records(conn, target, table, keys)
+    finally:
+        conn.close()
+
+
+def find_japan_names(db_path: Path, target: str, names: set[str]) -> list[FileInfo]:
+    """Japan records whose name is exactly one of ``names``, in stored order.
+
+    Uses the ``filename_lc`` index, then requires the exact spelling.
+    """
+    # A name holding a lone surrogate can't be in the catalog or be bound.
+    lowered = sorted({
+        name.lower() for name in names
+        if not any("\ud800" <= char <= "\udfff" for char in name)
+    })
+    if not lowered:
+        return []
+    table = get_table_name(target)
+    conn = _connect(db_path)
+    try:
+        conn.execute("BEGIN")
+        hits: dict[tuple, str] = {}
+        for chunk in _chunks(lowered, _KEY_CHUNK):
+            for pack_id, position, filename in conn.execute(
+                f"SELECT pack_id, position, filename FROM {table}_bundles "
+                f"WHERE filename_lc IN ({','.join('?' * len(chunk))})",
+                chunk,
+            ):
+                if filename in names:
+                    hits[pack_id, position] = filename
+        return _japan_records(conn, target, table, sorted(hits), hits)
     finally:
         conn.close()
