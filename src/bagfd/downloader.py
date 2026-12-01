@@ -86,28 +86,47 @@ class PathLockManager:
     its own.
 
     Lock files live in a central ``lock_dir`` keyed by a hash of the resolved
-    path, so they never litter the cache or the user's output directory.
+    path, so they never litter the cache or the user's output directory. A
+    path's thread lock is kept only while someone holds or waits for it, so a
+    long-lived client doesn't grow with every file it has ever touched.
     """
 
     def __init__(self, lock_dir: Path, timeout: float = 300):
         self.lock_dir = Path(lock_dir)
         self.timeout = timeout
         self._guard = threading.Lock()
-        self._thread_locks: dict[str, threading.Lock] = {}
+        # key -> [thread lock, number of threads holding or waiting for it]
+        self._thread_locks: dict[str, list] = {}
 
     def _key(self, path: Path) -> str:
         return hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()
 
     @contextmanager
+    def _thread_lock(self, key: str):
+        """The thread lock of ``key``, kept for as long as the block runs."""
+        with self._guard:
+            entry = self._thread_locks.get(key)
+            if entry is None:
+                entry = self._thread_locks[key] = [threading.Lock(), 0]
+            # Counted before acquiring, so a waiter keeps the entry alive.
+            entry[1] += 1
+        try:
+            yield entry[0]
+        finally:
+            with self._guard:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    del self._thread_locks[key]
+
+    @contextmanager
     def lock(self, path: Path):
         """Hold the combined thread+process lock for ``path`` for the block."""
         key = self._key(path)
-        with self._guard:
-            thread_lock = self._thread_locks.setdefault(key, threading.Lock())
-        self.lock_dir.mkdir(parents=True, exist_ok=True)
-        file_lock = FileLock(str(self.lock_dir / f"{key}.lock"), timeout=self.timeout)
-        with thread_lock, file_lock:
-            yield
+        with self._thread_lock(key) as thread_lock:
+            self.lock_dir.mkdir(parents=True, exist_ok=True)
+            file_lock = FileLock(str(self.lock_dir / f"{key}.lock"), timeout=self.timeout)
+            with thread_lock, file_lock:
+                yield
 
     @contextmanager
     def try_lock(self, path: Path):
@@ -119,25 +138,24 @@ class PathLockManager:
         Windows raises ``WinError 32`` and on Linux strands the open reader.
         """
         key = self._key(path)
-        with self._guard:
-            thread_lock = self._thread_locks.setdefault(key, threading.Lock())
-        if not thread_lock.acquire(blocking=False):
-            yield False
-            return
-        try:
-            self.lock_dir.mkdir(parents=True, exist_ok=True)
-            file_lock = FileLock(str(self.lock_dir / f"{key}.lock"), timeout=0)
-            try:
-                file_lock.acquire()
-            except Timeout:
+        with self._thread_lock(key) as thread_lock:
+            if not thread_lock.acquire(blocking=False):
                 yield False
                 return
             try:
-                yield True
+                self.lock_dir.mkdir(parents=True, exist_ok=True)
+                file_lock = FileLock(str(self.lock_dir / f"{key}.lock"), timeout=0)
+                try:
+                    file_lock.acquire()
+                except Timeout:
+                    yield False
+                    return
+                try:
+                    yield True
+                finally:
+                    file_lock.release()
             finally:
-                file_lock.release()
-        finally:
-            thread_lock.release()
+                thread_lock.release()
 
 
 @dataclass

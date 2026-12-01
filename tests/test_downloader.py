@@ -1,6 +1,7 @@
 """
 Unit tests for bagfd.downloader — no network required.
 """
+import contextlib
 import hashlib
 import io
 import threading
@@ -463,3 +464,73 @@ class TestUnfinishedFilesAndCleanup:
         paths = client.get_latest_files("*", "japan-android", verify=verify)
         assert cleared
         assert [p.read_bytes() for p in paths] == [b"a" * 100]
+
+
+class TestPathLockMemory:
+    """A long-lived client must not keep an entry for every path it ever locked."""
+
+    def test_entries_are_dropped_after_every_kind_of_use(self, tmp_path):
+        locks = PathLockManager(tmp_path / "locks")
+        with locks.lock(tmp_path / "a"):
+            def busy():
+                with locks.try_lock(tmp_path / "a") as acquired:
+                    assert not acquired
+            _in_other_thread(busy)
+        with locks.try_lock(tmp_path / "b") as acquired:
+            assert acquired
+        with pytest.raises(RuntimeError):
+            with locks.lock(tmp_path / "c"):
+                raise RuntimeError("inside the block")
+        with pytest.raises(RuntimeError):
+            with locks.try_lock(tmp_path / "d"):
+                raise RuntimeError("inside the block")
+        assert locks._thread_locks == {}
+
+    def test_entry_is_dropped_when_the_file_lock_cannot_be_taken(
+        self, tmp_path, monkeypatch,
+    ):
+        locks = PathLockManager(tmp_path / "locks")
+
+        def unavailable(*args, **kwargs):
+            raise OSError("no lock file")
+
+        monkeypatch.setattr(bagfd.downloader, "FileLock", unavailable)
+        for method in (locks.lock, locks.try_lock):
+            with pytest.raises(OSError):
+                with method(tmp_path / "a"):
+                    pass
+        assert locks._thread_locks == {}
+
+    def test_threads_still_exclude_each_other_while_entries_come_and_go(
+        self, tmp_path, monkeypatch,
+    ):
+        # Without the file lock, only the per-path thread lock keeps threads
+        # apart, so dropping an entry too early shows up as two holders.
+        monkeypatch.setattr(
+            bagfd.downloader, "FileLock", lambda *a, **k: contextlib.nullcontext())
+        locks = PathLockManager(tmp_path / "locks")
+        paths = [tmp_path / "a", tmp_path / "b"]
+        holders = {path: 0 for path in paths}
+        overlaps = []
+        count = threading.Lock()
+
+        def work(index):
+            for turn in range(150):
+                path = paths[(index + turn) % 2]
+                with locks.lock(path):
+                    with count:
+                        holders[path] += 1
+                        if holders[path] > 1:
+                            overlaps.append(path)
+                    time.sleep(0.0002)
+                    with count:
+                        holders[path] -= 1
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        assert not any(thread.is_alive() for thread in threads)
+        assert not overlaps
+        assert locks._thread_locks == {}
