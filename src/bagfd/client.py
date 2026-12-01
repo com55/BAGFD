@@ -36,7 +36,6 @@ import os
 import shutil
 import stat
 import threading
-import uuid
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -56,7 +55,14 @@ from .database import (
     init_database,
     prune_stale_cache,
 )
-from .downloader import DownloadItem, PathLockManager, _hash_matches, download_files
+from .downloader import (
+    DownloadItem,
+    PathLockManager,
+    _hash_matches,
+    download_files,
+    open_part,
+    part_path,
+)
 from .enums import FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
 from .filter import FileFilter
@@ -91,13 +97,16 @@ def _is_cached(path: Path, size: int | None, verify: VerifyMethod) -> bool:
 
 
 def _extract_member(zf: zipfile.ZipFile, member: str, target: Path) -> None:
-    """Extract ``member`` to ``target`` in chunks, replacing it only on success."""
+    """Extract ``member`` to ``target`` in chunks, replacing it only on success.
+
+    The caller holds ``target``'s path lock.
+    """
     # Resolved so that a symlinked target is written through, not replaced.
     dest = target.resolve()
     # Created with open() rather than mkstemp() to keep umask-based permissions.
-    temp = dest.parent / f".bagfd-{uuid.uuid4().hex}.part"
+    temp = part_path(dest)
     try:
-        with zf.open(member) as src, open(temp, 'xb') as dst:
+        with zf.open(member) as src, open_part(temp) as dst:
             shutil.copyfileobj(src, dst, 64 * 1024)
         if dest.exists():
             shutil.copymode(dest, temp)
@@ -1097,9 +1106,11 @@ class BlueArchiveGameFilesDownloader:
                         info = zf.getinfo(member)
                         if [info.file_size, info.CRC] != members[member]:
                             raise zipfile.BadZipFile(f"{member} differs from metadata")
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        # Reading to the end checks the CRC32 against ``info``.
-                        _extract_member(zf, member, target)
+                        # The zip's lock is held; a target's lock is only
+                        # ever taken inside it. Cache cleanup honours it.
+                        with self._file_locks.lock(target):
+                            # Reading to the end checks the CRC32 against ``info``.
+                            _extract_member(zf, member, target)
             except (zipfile.BadZipFile, zlib.error, EOFError, KeyError) as exc:
                 logger.warning(
                     "Could not restore files from %s (%s); replacing the pack",
@@ -1156,7 +1167,7 @@ class BlueArchiveGameFilesDownloader:
                     if not overwrite and target.exists():
                         delivered.append(target)
                         continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    _extract_member(zf, member, target)
+                    with self._file_locks.lock(target):
+                        _extract_member(zf, member, target)
                     delivered.append(target)
         return delivered

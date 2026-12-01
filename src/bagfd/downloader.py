@@ -13,12 +13,14 @@ each item it decides whether an existing local file can be reused, governed by
 """
 import hashlib
 import logging
+import os
 import threading
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import requests
 from filelock import FileLock, Timeout
@@ -28,6 +30,41 @@ from urllib3.util.retry import Retry
 from .enums import VerifyMethod
 
 logger = logging.getLogger(__name__)
+
+PART_SUFFIX = ".bagfd-part"
+
+
+def part_path(dest: Path) -> Path:
+    """Where ``dest`` is written until it is complete.
+
+    The name follows from the destination, so cache cleanup can tell which
+    lock guards an unfinished file.
+    """
+    return dest.with_name(dest.name + PART_SUFFIX)
+
+
+def lock_target(entry: Path) -> Path:
+    """The path whose lock guards ``entry``: for a part file, its destination."""
+    if entry.name.endswith(PART_SUFFIX):
+        return entry.with_name(entry.name[: -len(PART_SUFFIX)])
+    return entry
+
+
+def open_part(part: Path) -> BinaryIO:
+    """Create ``part`` anew for writing, along with its directory.
+
+    The caller holds the destination's lock, so there is one writer. A leftover
+    from an interrupted run is removed first.
+    """
+    for last_try in (False, True):
+        try:
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.unlink(missing_ok=True)
+            return open(part, "xb")
+        except FileNotFoundError:
+            # Cache cleanup may remove the still-empty directory in between.
+            if last_try:
+                raise
 
 
 class PathLockManager:
@@ -186,12 +223,18 @@ def _download_one(
                 logger.warning("Could not remove %s: %s", item.sidecar.name, exc)
         if item.dest.exists():
             item.dest.unlink()
-        item.dest.parent.mkdir(parents=True, exist_ok=True)
         response = session.get(item.url, stream=True)
         response.raise_for_status()
-        with open(item.dest, "wb") as f:
-            for chunk in response.iter_content(chunk_size=65536):
-                f.write(chunk)
+        # Written beside the destination and renamed once complete, so a cut
+        # download is never taken for a cached file.
+        part = part_path(item.dest)
+        try:
+            with open_part(part) as f:
+                for chunk in response.iter_content(chunk_size=65536):
+                    f.write(chunk)
+            os.replace(part, item.dest)
+        finally:
+            part.unlink(missing_ok=True)
         logger.debug("Downloaded: %s", item.dest.name)
         return item.dest
 

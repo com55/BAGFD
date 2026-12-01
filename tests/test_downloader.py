@@ -2,12 +2,32 @@
 Unit tests for bagfd.downloader — no network required.
 """
 import hashlib
+import io
 import threading
 import time
+import zipfile
 import zlib
 from concurrent.futures import ProcessPoolExecutor
 
-from bagfd.downloader import DownloadItem, PathLockManager, _hash_matches, _is_valid_cache
+import pytest
+import requests
+
+import bagfd.client
+from bagfd import BlueArchiveGameFilesDownloader
+from bagfd.database import (
+    clear_cache_for_platform,
+    get_table_name,
+    prune_stale_cache,
+    save_game_files,
+    update_version,
+)
+from bagfd.downloader import (
+    DownloadItem,
+    PathLockManager,
+    _hash_matches,
+    _is_valid_cache,
+    download_files,
+)
 from bagfd.enums import VerifyMethod
 
 
@@ -262,3 +282,184 @@ class TestPruneStaleCache:
             prune_stale_cache(tmp_path / "cache", "global-android", {}, mgr)
 
         assert busy.exists()
+
+
+# ---------------------------------------------------------------------------
+# Unfinished files: never left in the cache, never removed while being written
+# ---------------------------------------------------------------------------
+
+class _Chunks:
+    """A streamed response; callables among the chunks are run, not yielded."""
+
+    def __init__(self, *chunks):
+        self.chunks = chunks
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        for chunk in self.chunks:
+            if isinstance(chunk, BaseException):
+                raise chunk
+            if callable(chunk):
+                chunk()
+            else:
+                yield chunk
+
+
+class _FakeSession:
+    def __init__(self, respond):
+        self.respond = respond
+
+    def mount(self, prefix, adapter):
+        pass
+
+    def get(self, url, stream=True):
+        return self.respond(url)
+
+
+def _in_other_thread(func):
+    errors = []
+
+    def run():
+        try:
+            func()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive() and not errors, errors
+
+
+def _zip_of(members):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _japan_client(root, monkeypatch, packs, cut=()):
+    """A client whose fake server cuts the named packs halfway."""
+    client = BlueArchiveGameFilesDownloader(data_dir=root)
+    update_version(client.db_path, "japan-android", "1.0.0")
+    served, rows = {}, []
+    for pack, members in packs.items():
+        data = _zip_of(members)
+        served["https://jp/" + pack] = data
+        rows.append((pack, "https://jp/" + pack, "crc32", str(zlib.crc32(data)),
+                     len(data), sorted(members)))
+    save_game_files(client.db_path, get_table_name("japan-android"), rows)
+
+    def get(url, stream=True):
+        data = served[url]
+        if url.rsplit("/", 1)[1] in cut:
+            return _Chunks(data[:len(data) // 2], requests.ConnectionError("cut"))
+        return _Chunks(data)
+
+    monkeypatch.setattr(client.session, "get", get)
+    return client
+
+
+class TestUnfinishedDownloads:
+    def test_cut_download_leaves_no_file(self, tmp_path):
+        from bagfd.downloader import part_path
+
+        item = DownloadItem(url="u", dest=tmp_path / "cache" / "a.bin", size=8)
+        session = _FakeSession(
+            lambda url: _Chunks(b"half", requests.ConnectionError("cut")))
+        assert download_files([item], session) == []
+        assert not item.dest.exists()
+        assert not part_path(item.dest).exists()
+
+    @pytest.mark.parametrize("verify", ["hash", "size", "none"])
+    def test_cut_pack_does_not_break_the_other_packs(
+        self, tmp_path, monkeypatch, caplog, verify,
+    ):
+        client = _japan_client(tmp_path, monkeypatch, {
+            "Good.zip": {"a.bundle": b"a" * 100},
+            "Bad.zip": {"b.bundle": b"b" * 5000},
+        }, cut={"Bad.zip"})
+        paths = client.get_latest_files("*", "japan-android", verify=verify)
+        assert [p.name for p in paths] == ["a.bundle"]
+        assert "Retrieved 1 of 2" in caplog.text
+        assert not (client.zip_cache / "japan-android" / "Bad.zip").exists()
+
+
+class TestUnfinishedFilesAndCleanup:
+    @pytest.mark.parametrize("clean", [
+        lambda cache, locks: prune_stale_cache(cache, "global-android", {}, locks),
+        lambda cache, locks: clear_cache_for_platform(cache, "global-android", locks),
+    ], ids=["prune", "clear"])
+    def test_part_file_survives_while_its_destination_is_locked(self, tmp_path, clean):
+        from bagfd.downloader import part_path
+
+        locks = PathLockManager(tmp_path / "locks")
+        cache = tmp_path / "cache"
+        part = part_path(cache / "global-android" / "sub" / "a.bin")
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"x")
+        with locks.lock(cache / "global-android" / "sub" / "a.bin"):
+            _in_other_thread(lambda: clean(cache, locks))
+            assert part.exists()
+        clean(cache, locks)
+        assert not part.exists()
+
+    @pytest.mark.parametrize("when", ["before_response", "between_chunks"])
+    def test_download_succeeds_while_pruned(self, tmp_path, when):
+        locks = PathLockManager(tmp_path / "locks")
+        cache = tmp_path / "cache"
+        dest = cache / "global-android" / "sub" / "a.bin"
+
+        def prune():
+            _in_other_thread(
+                lambda: prune_stale_cache(cache, "global-android", {}, locks))
+
+        def respond(url):
+            if when == "before_response":
+                prune()
+                return _Chunks(b"ab", b"cd")
+            return _Chunks(b"ab", prune, b"cd")
+
+        item = DownloadItem(url="u", dest=dest, size=4)
+        assert download_files([item], _FakeSession(respond), locks=locks) == [dest]
+        assert dest.read_bytes() == b"abcd"
+
+    def test_open_part_retries_when_directory_vanishes(self, tmp_path, monkeypatch):
+        import builtins
+
+        part = tmp_path / "sub" / "a.bin.bagfd-part"
+        removed = []
+
+        def open_after_cleanup(path, mode):
+            if not removed:
+                # Cleanup removes the empty directory just before the open.
+                part.parent.rmdir()
+                removed.append(True)
+            return builtins.open(path, mode)
+
+        monkeypatch.setattr(bagfd.downloader, "open", open_after_cleanup, raising=False)
+        with bagfd.downloader.open_part(part) as f:
+            f.write(b"x")
+        assert removed and part.read_bytes() == b"x"
+
+    @pytest.mark.parametrize("verify", ["hash", "size"])
+    def test_extraction_survives_cache_clear(self, tmp_path, monkeypatch, verify):
+        client = _japan_client(
+            tmp_path, monkeypatch, {"One.zip": {"a.bundle": b"a" * 100}})
+        real = bagfd.client.shutil.copyfileobj
+        cleared = []
+
+        def copy_after_clear(src, dst, length):
+            _in_other_thread(lambda: clear_cache_for_platform(
+                client.data_dir / "download_cache", "japan-android",
+                client._file_locks))
+            cleared.append(True)
+            return real(src, dst, length)
+
+        monkeypatch.setattr(bagfd.client.shutil, "copyfileobj", copy_after_clear)
+        paths = client.get_latest_files("*", "japan-android", verify=verify)
+        assert cleared
+        assert [p.read_bytes() for p in paths] == [b"a" * 100]

@@ -11,7 +11,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Iterable, Optional, Dict, Tuple
 
-from .downloader import _hash_matches
+from .downloader import _hash_matches, lock_target
 from .zipmeta import META_SUFFIX, load_meta
 
 if TYPE_CHECKING:
@@ -624,7 +624,7 @@ def _prune_cache_entry(
     downloader is actively writing is skipped rather than hashed mid-write.
     """
     if locks is not None:
-        with locks.try_lock(entry) as acquired:
+        with locks.try_lock(lock_target(entry)) as acquired:
             if not acquired:
                 logger.debug(f"Skipped in-use cache file: {entry.name}")
                 return
@@ -637,7 +637,7 @@ def _prune_cache_entry(
 def _remove_cache_entry(entry: Path, locks: "PathLockManager | None") -> None:
     """Delete one cache entry, guarded by ``locks`` and tolerant of in-use files."""
     if locks is not None and entry.is_file():
-        with locks.try_lock(entry) as acquired:
+        with locks.try_lock(lock_target(entry)) as acquired:
             if not acquired:
                 logger.debug(f"Skipped in-use cache file: {entry.name}")
                 return
