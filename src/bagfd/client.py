@@ -319,10 +319,10 @@ class BlueArchiveGameFilesDownloader:
             match_case: If True, letter case must match exactly (default
                 False: case is ignored). Applies to string patterns only.
             on_progress: Optional callback receiving `DownloadProgress` reports.
-                It is called from the calling thread and from download
-                threads, never concurrently. Return quickly, and don't call
-                back into this client or wait for the calling thread (that can
-                deadlock). An exception it raises is logged once and otherwise
+                It is called from the calling thread and from worker
+                threads, never concurrently. Return quickly (a slow callback
+                slows the downloads), and don't call back into this client or
+                wait for the calling thread (that can deadlock). An exception it raises is logged once and otherwise
                 ignored. There is no "finished" report; the call returning is
                 the end. Stages can repeat, and ones that don't happen are not
                 reported. Byte numbers cover this call only; the total is an

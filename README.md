@@ -220,10 +220,11 @@ Stages that don't happen aren't reported, stages can repeat, and there is no
 call has received. `bytes_total` starts as the estimate `get_download_size`
 would give and can rise (a cached file turned out to be bad) or fall (a
 download failed, or something was already cached); it is never below
-`bytes_done`. Reports that only change numbers are at least 0.1 s apart. The
-callback runs on the calling thread and on download threads, never
-concurrently: return quickly, and don't call back into the client or wait for
-the calling thread. Its exceptions are logged once and ignored.
+`bytes_done`. Reports that only change numbers are at least 0.1 s apart, except
+the final numbers of a download. The callback runs on the calling thread and on
+worker threads, never concurrently: return quickly (a slow callback slows the
+downloads), and don't call back into the client or wait for the calling thread.
+Its exceptions are logged once and ignored.
 
 #### `get_download_size` — ask before downloading
 
