@@ -2,6 +2,7 @@
 
 - `FileInfo` / `PackInfo` — results of `query`.
 - `DownloadResult` — outcome of `download`.
+- `DownloadProgress` — what `get_latest_files` reports to ``on_progress``.
 - `TooManyFilesError` — raised when a pattern matches too many files.
 """
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .enums import Platform, Server
+from .enums import DownloadStage, Platform, Server
 from .targets import split_target
 
 
@@ -33,6 +34,24 @@ class ResourceUnavailableError(Exception):
     or the game changing its endpoint / access method. Retry; if it keeps
     failing, the access path may need updating.
     """
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    """One progress report of `get_latest_files`.
+
+    Attributes:
+        stage: What is being done.
+        bytes_done: Bytes received so far; None for stages that don't count
+            bytes (only ``DOWNLOADING`` and ``FETCHING_GAME_INFO`` do).
+        bytes_total: Bytes expected; None if unknown. For ``DOWNLOADING`` it
+            starts as an estimate and can rise or fall, and is never below
+            ``bytes_done``.
+    """
+
+    stage: DownloadStage
+    bytes_done: int | None = None
+    bytes_total: int | None = None
 
 
 @dataclass

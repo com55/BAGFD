@@ -27,6 +27,7 @@ Option enums live in `bagfd.enums` and are imported explicitly:
 
 from .client import BlueArchiveGameFilesDownloader
 from .models import (
+    DownloadProgress,
     DownloadResult,
     FileInfo,
     PackInfo,
@@ -36,6 +37,7 @@ from .models import (
 
 __all__ = [
     'BlueArchiveGameFilesDownloader',
+    'DownloadProgress',
     'DownloadResult',
     'FileInfo',
     'PackInfo',
