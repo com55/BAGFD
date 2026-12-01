@@ -38,6 +38,7 @@ import stat
 import threading
 import zipfile
 import zlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -63,11 +64,13 @@ from .downloader import (
     open_part,
     part_path,
 )
-from .enums import FilterMethod, Platform, Server, VerifyMethod
+from .enums import DownloadStage, FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
 from .filter import FileFilter
+from .progress import ProgressReporter
 from .search import FileLimit, find_japan_names, search_catalog
 from .models import (
+    DownloadProgress,
     DownloadResult,
     FileInfo,
     PackInfo,
@@ -80,6 +83,11 @@ from .zipmeta import discard_meta, file_matches, load_meta, meta_path, write_met
 logger = logging.getLogger(__name__)
 
 _ALL_PLATFORMS = SUPPORTED_TARGETS
+
+
+def _forward(progress: ProgressReporter | None) -> dict:
+    """``progress`` as a keyword argument, left out when there is none."""
+    return {} if progress is None else {"progress": progress}
 
 
 def _is_cached(path: Path, size: int | None, verify: VerifyMethod) -> bool:
@@ -260,6 +268,7 @@ class BlueArchiveGameFilesDownloader:
         server: Server | str | None = None,
         max_files_scope: Literal["total", "per_pattern"] = "total",
         match_case: bool = False,
+        on_progress: Callable[[DownloadProgress], None] | None = None,
     ) -> list[Path]:
         """Ensure the latest matching files exist in ``cache_dir`` and return them.
 
@@ -309,6 +318,15 @@ class BlueArchiveGameFilesDownloader:
                 are not limited by ``max_files``.
             match_case: If True, letter case must match exactly (default
                 False: case is ignored). Applies to string patterns only.
+            on_progress: Optional callback receiving `DownloadProgress` reports.
+                It is called from the calling thread and from download
+                threads, never concurrently. Return quickly, and don't call
+                back into this client or wait for the calling thread (that can
+                deadlock). An exception it raises is logged once and otherwise
+                ignored. There is no "finished" report; the call returning is
+                the end. Stages can repeat, and ones that don't happen are not
+                reported. Byte numbers cover this call only; the total is an
+                estimate that can rise or fall.
 
         Returns:
             Paths to the matching files inside ``cache_dir``.
@@ -363,7 +381,8 @@ class BlueArchiveGameFilesDownloader:
             )
 
         cache_dir = Path(cache_dir) if cache_dir is not None else self.data_dir / "download_cache"
-        self._ensure_fresh(target, cache_dir=cache_dir)
+        progress = None if on_progress is None else ProgressReporter(on_progress)
+        self._ensure_fresh(target, cache_dir=cache_dir, **_forward(progress))
 
         if selected_files is None:
             if pattern_list is None:
@@ -384,11 +403,16 @@ class BlueArchiveGameFilesDownloader:
 
         platform_cache = cache_dir / target
         platform_cache.mkdir(parents=True, exist_ok=True)
+        if progress is not None:
+            progress.expect(self._pending_downloads(target, matches, cache_dir, verify))
 
         target_server, _device = split_target(target)
         if target_server is Server.GLOBAL:
             items = self._global_items(matches, platform_cache)
-            delivered = download_files(items, self.session, workers, show_progress, verify=verify, locks=self._file_locks)
+            delivered = download_files(
+                items, self.session, workers, show_progress, verify=verify,
+                locks=self._file_locks, **_forward(progress),
+            )
             if items and not delivered:
                 raise ResourceUnavailableError(
                     f"None of the {len(items)} current game file(s) for {target} "
@@ -406,6 +430,7 @@ class BlueArchiveGameFilesDownloader:
         packs = self._group_japan(matches, zips_dir, verify)
         delivered = self._get_japan_cached(
             packs, zips_dir, platform_cache, verify, workers, show_progress,
+            **_forward(progress),
         )
         expected = len({fi.name for fi in matches})
         if expected and not delivered:
@@ -797,7 +822,9 @@ class BlueArchiveGameFilesDownloader:
         """Expand and validate one bulk server/platform selection."""
         return resolve_targets(platform, server=server)
 
-    def _fetch_platform(self, platform: str, force: bool) -> bool:
+    def _fetch_platform(
+        self, platform: str, force: bool, progress: ProgressReporter | None = None,
+    ) -> bool:
         """Refresh one validated target and report whether its catalog changed."""
         target_server, _device = split_target(platform)
         if target_server is Server.GLOBAL:
@@ -808,13 +835,34 @@ class BlueArchiveGameFilesDownloader:
         )
         return bool(results.get(platform))
 
-    def _ensure_fresh(self, platform: str, cache_dir: Path | None = None, background: bool = False) -> None:
+    def _ensure_fresh(
+        self,
+        platform: str,
+        cache_dir: Path | None = None,
+        background: bool = False,
+        progress: ProgressReporter | None = None,
+    ) -> None:
         """Refresh the catalog if due, pruning caches on a catalog change."""
         if background:
             self._ensure_fresh_background(platform, cache_dir)
             return
+        if progress is not None:
+            progress.stage(DownloadStage.CHECKING_CATALOG)
         if self._fetch_platform(platform, force=False):
+            if progress is not None and self._has_cached_files(platform, cache_dir):
+                progress.stage(DownloadStage.CLEANING_CACHE)
             self._prune_stale_cache(platform, cache_dir)
+
+    def _has_cached_files(self, platform: str, cache_dir: Path | None) -> bool:
+        """Whether pruning ``platform`` has any cached file to look at."""
+        roots = [self.zip_cache, self.data_dir / "download_cache"]
+        if cache_dir is not None:
+            roots.append(Path(cache_dir))
+        return any(
+            entry.is_file()
+            for root in roots
+            for entry in (root / platform).rglob("*")
+        )
 
     def _ensure_fresh_background(self, platform: str, cache_dir: Path | None = None) -> None:
         """Refresh the catalog on a daemon thread; returns immediately.
@@ -971,6 +1019,7 @@ class BlueArchiveGameFilesDownloader:
         verify: VerifyMethod,
         workers: int,
         show_progress: bool,
+        progress: ProgressReporter | None = None,
     ) -> None:
         """Ensure the zip pack for each entry in ``packs`` exists in ``zips_dir``."""
         if not packs:
@@ -984,7 +1033,10 @@ class BlueArchiveGameFilesDownloader:
             )
             for name, (pk, _matched) in packs.items()
         ]
-        download_files(items, self.session, workers, show_progress, verify=verify, locks=self._file_locks)
+        download_files(
+            items, self.session, workers, show_progress, verify=verify,
+            locks=self._file_locks, **_forward(progress),
+        )
 
     def _get_japan_cached(
         self,
@@ -994,6 +1046,7 @@ class BlueArchiveGameFilesDownloader:
         verify: VerifyMethod,
         workers: int,
         show_progress: bool,
+        progress: ProgressReporter | None = None,
     ) -> list[Path]:
         """Return the matched members in ``dest_dir``, hashing packs only if needed.
 
@@ -1005,7 +1058,9 @@ class BlueArchiveGameFilesDownloader:
         results: dict[str, list[Path]] = {}
         pending: dict[str, tuple[PackInfo, set[str]]] = {}
         for name, entry in packs.items():
-            paths = self._deliver_from_metadata(name, entry, zips_dir, dest_dir, verify)
+            paths = self._deliver_from_metadata(
+                name, entry, zips_dir, dest_dir, verify, **_forward(progress),
+            )
             if paths is None:
                 pending[name] = entry
             else:
@@ -1014,16 +1069,25 @@ class BlueArchiveGameFilesDownloader:
         if pending:
             to_fetch = pending
             if verify == VerifyMethod.HASH:
-                recorded = self._record_zip_metadata(pending, zips_dir, workers)
+                recorded = self._record_zip_metadata(
+                    pending, zips_dir, workers, **_forward(progress),
+                )
                 to_fetch = {n: e for n, e in pending.items() if n not in recorded}
-            self._fetch_japan_zips(to_fetch, zips_dir, verify, workers, show_progress)
+            self._fetch_japan_zips(
+                to_fetch, zips_dir, verify, workers, show_progress, **_forward(progress),
+            )
             if verify == VerifyMethod.HASH:
-                self._record_zip_metadata(to_fetch, zips_dir, workers)
+                self._record_zip_metadata(
+                    to_fetch, zips_dir, workers, **_forward(progress),
+                )
             for name, entry in pending.items():
-                paths = self._deliver_from_metadata(name, entry, zips_dir, dest_dir, verify)
+                paths = self._deliver_from_metadata(
+                    name, entry, zips_dir, dest_dir, verify, **_forward(progress),
+                )
                 if paths is None:
                     paths = self._extract_japan(
-                        {name: entry}, zips_dir, dest_dir, with_path=True, overwrite=False,
+                        {name: entry}, zips_dir, dest_dir, with_path=True,
+                        overwrite=False, **_forward(progress),
                     )
                 results[name] = paths
 
@@ -1034,6 +1098,7 @@ class BlueArchiveGameFilesDownloader:
         packs: dict[str, tuple[PackInfo, set[str]]],
         zips_dir: Path,
         workers: int,
+        progress: ProgressReporter | None = None,
     ) -> set[str]:
         """Hash the cached packs; write metadata for those matching the catalog.
 
@@ -1046,6 +1111,8 @@ class BlueArchiveGameFilesDownloader:
             with self._file_locks.lock(zip_path):
                 # Checked under the lock: prune or clean() may delete the pack.
                 try:
+                    if progress is not None and zip_path.is_file():
+                        progress.verifying()
                     matches = zip_path.is_file() and _hash_matches(
                         zip_path, pack.hash_type, pack.hash_value,
                     )
@@ -1071,6 +1138,7 @@ class BlueArchiveGameFilesDownloader:
         zips_dir: Path,
         dest_dir: Path,
         verify: VerifyMethod,
+        progress: ProgressReporter | None = None,
     ) -> list[Path] | None:
         """Serve one pack's matched members using its metadata.
 
@@ -1096,10 +1164,15 @@ class BlueArchiveGameFilesDownloader:
                 if target is None:
                     continue
                 delivered.append(target)
+                if (progress is not None and verify == VerifyMethod.HASH
+                        and target.is_file()):
+                    progress.verifying()
                 if not file_matches(target, size, crc, verify):
                     damaged.append((member, target))
             if not damaged:
                 return delivered
+            if progress is not None:
+                progress.stage(DownloadStage.EXTRACTING)
             try:
                 with zipfile.ZipFile(zip_path) as zf:
                     for member, target in damaged:
@@ -1135,6 +1208,7 @@ class BlueArchiveGameFilesDownloader:
         dest_dir: Path,
         with_path: bool,
         overwrite: bool,
+        progress: ProgressReporter | None = None,
     ) -> list[Path]:
         """Extract matched members from cached zips into ``dest_dir``.
 
@@ -1167,6 +1241,8 @@ class BlueArchiveGameFilesDownloader:
                     if not overwrite and target.exists():
                         delivered.append(target)
                         continue
+                    if progress is not None:
+                        progress.stage(DownloadStage.EXTRACTING)
                     with self._file_locks.lock(target):
                         _extract_member(zf, member, target)
                     delivered.append(target)

@@ -11,6 +11,8 @@ each item it decides whether an existing local file can be reused, governed by
 
 `VerifyMethod` is a `StrEnum`, so plain strings ("hash", "size", "none") work.
 """
+from __future__ import annotations
+
 import hashlib
 import logging
 import os
@@ -20,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 import requests
 from filelock import FileLock, Timeout
@@ -28,6 +30,9 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .enums import VerifyMethod
+
+if TYPE_CHECKING:
+    from .progress import ProgressReporter
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +207,7 @@ def _download_one(
     verify: VerifyMethod = VerifyMethod.HASH,
     force: bool = False,
     locks: PathLockManager | None = None,
+    progress: ProgressReporter | None = None,
 ) -> Path:
     """Download a single item, reusing a valid cached file unless ``force``.
 
@@ -213,30 +219,57 @@ def _download_one(
     """
     cm = locks.lock(item.dest) if locks is not None else nullcontext()
     with cm:
-        if not force and _is_valid_cache(item, verify):
-            logger.debug("Cache hit: %s", item.dest.name)
-            return item.dest
-        if item.sidecar is not None:
-            try:
-                item.sidecar.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Could not remove %s: %s", item.sidecar.name, exc)
-        if item.dest.exists():
-            item.dest.unlink()
-        response = session.get(item.url, stream=True)
-        response.raise_for_status()
-        # Written beside the destination and renamed once complete, so a cut
-        # download is never taken for a cached file.
-        part = part_path(item.dest)
+        if not force:
+            if progress is not None and _would_hash(item, verify):
+                progress.verifying()
+            if _is_valid_cache(item, verify):
+                logger.debug("Cache hit: %s", item.dest.name)
+                return item.dest
+        transfer = None if progress is None else progress.transfer(item.dest, item.size)
         try:
-            with open_part(part) as f:
-                for chunk in response.iter_content(chunk_size=65536):
-                    f.write(chunk)
-            os.replace(part, item.dest)
-        finally:
-            part.unlink(missing_ok=True)
+            _fetch(item, session, transfer)
+        except BaseException:
+            if transfer is not None:
+                transfer.fail()
+            raise
+        if transfer is not None:
+            transfer.done()
         logger.debug("Downloaded: %s", item.dest.name)
         return item.dest
+
+
+def _would_hash(item: DownloadItem, verify: VerifyMethod) -> bool:
+    """Whether checking the cached copy of ``item`` means reading all of it."""
+    return (
+        verify not in (VerifyMethod.NONE, VerifyMethod.SIZE)
+        and bool(item.hash_type) and item.hash_value is not None
+        and item.dest.exists()
+    )
+
+
+def _fetch(item: DownloadItem, session: requests.Session, transfer) -> None:
+    """Replace ``item.dest`` with a fresh download, counting into ``transfer``."""
+    if item.sidecar is not None:
+        try:
+            item.sidecar.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove %s: %s", item.sidecar.name, exc)
+    if item.dest.exists():
+        item.dest.unlink()
+    response = session.get(item.url, stream=True)
+    response.raise_for_status()
+    # Written beside the destination and renamed once complete, so a cut
+    # download is never taken for a cached file.
+    part = part_path(item.dest)
+    try:
+        with open_part(part) as f:
+            for chunk in response.iter_content(chunk_size=65536):
+                f.write(chunk)
+                if transfer is not None:
+                    transfer.add(len(chunk))
+        os.replace(part, item.dest)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def download_files(
@@ -247,6 +280,7 @@ def download_files(
     verify: VerifyMethod = VerifyMethod.HASH,
     force: bool = False,
     locks: PathLockManager | None = None,
+    progress: ProgressReporter | None = None,
 ) -> list[Path]:
     """Download ``items`` concurrently and return the local paths that succeeded.
 
@@ -259,6 +293,7 @@ def download_files(
         force: Always re-download, ignoring any cached file.
         locks: Optional `PathLockManager` to serialize concurrent access to each
             destination across threads and processes sharing the cache.
+        progress: Optional `ProgressReporter`; this call is one of its batches.
 
     Failed downloads are logged and omitted from the returned list.
     """
@@ -278,21 +313,27 @@ def download_files(
 
     results: list[Path] = []
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_dest = {
-            executor.submit(_download_one, item, session, verify, force, locks): item.dest
-            for item in items
-        }
-        futures_iter = (
-            tqdm(as_completed(future_to_dest), total=len(items), desc="Downloading", unit="file")
-            if show_progress and has_tqdm
-            else as_completed(future_to_dest)
-        )
-        for future in futures_iter:
-            try:
-                results.append(future.result())
-            except Exception as e:
-                dest = future_to_dest[future]
-                logger.warning("Failed %s: %s", dest.name, e)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_dest = {
+                executor.submit(
+                    _download_one, item, session, verify, force, locks, progress,
+                ): item.dest
+                for item in items
+            }
+            futures_iter = (
+                tqdm(as_completed(future_to_dest), total=len(items), desc="Downloading", unit="file")
+                if show_progress and has_tqdm
+                else as_completed(future_to_dest)
+            )
+            for future in futures_iter:
+                try:
+                    results.append(future.result())
+                except Exception as e:
+                    dest = future_to_dest[future]
+                    logger.warning("Failed %s: %s", dest.name, e)
+    finally:
+        if progress is not None:
+            progress.finish_batch()
 
     return results

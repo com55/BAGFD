@@ -189,6 +189,41 @@ selected = client.query(
 paths = client.get_latest_files(selected, verify=VerifyMethod.HASH)
 ```
 
+#### Progress
+
+Pass `on_progress` to follow a `get_latest_files` call:
+
+```python
+def show(report):
+    if report.bytes_done is None:
+        print(report.stage)
+    else:
+        print(report.stage, report.bytes_done, report.bytes_total)
+
+paths = client.get_latest_files(
+    'azusa_swimsuit_spr', server=Server.JAPAN, platform=Platform.IOS,
+    on_progress=show,
+)
+```
+
+| `report.stage` | meaning |
+|---|---|
+| `checking_catalog` | checking, and if due downloading, the catalog |
+| `cleaning_cache` | pruning stale cache files (can hash them) |
+| `verifying` | hashing cached files or Japan packs |
+| `downloading` | downloading game files or packs; carries bytes |
+| `extracting` | Japan: extracting files from packs |
+
+Stages that don't happen aren't reported, stages can repeat, and there is no
+"finished" report: the call returning is the end. `bytes_done` counts what this
+call has received. `bytes_total` starts as the estimate `get_download_size`
+would give and can rise (a cached file turned out to be bad) or fall (a
+download failed, or something was already cached); it is never below
+`bytes_done`. Reports that only change numbers are at least 0.1 s apart. The
+callback runs on the calling thread and on download threads, never
+concurrently: return quickly, and don't call back into the client or wait for
+the calling thread. Its exceptions are logged once and ignored.
+
 #### `get_download_size` — ask before downloading
 
 Returns how many bytes `get_latest_files` is expected to download for records
