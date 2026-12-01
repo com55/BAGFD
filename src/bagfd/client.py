@@ -831,7 +831,7 @@ class BlueArchiveGameFilesDownloader:
             return fetch_global(self.session, self.db_path, force, target=platform)
         results = fetch_japan_servers(
             self.session, self.db_path, force, requested_targets=[platform],
-            temp_dir=self.data_dir / "tmp",
+            temp_dir=self.data_dir / "tmp", **_forward(progress),
         )
         return bool(results.get(platform))
 
@@ -848,7 +848,7 @@ class BlueArchiveGameFilesDownloader:
             return
         if progress is not None:
             progress.stage(DownloadStage.CHECKING_CATALOG)
-        if self._fetch_platform(platform, force=False):
+        if self._fetch_platform(platform, force=False, **_forward(progress)):
             if progress is not None and self._has_cached_files(platform, cache_dir):
                 progress.stage(DownloadStage.CLEANING_CACHE)
             self._prune_stale_cache(platform, cache_dir)

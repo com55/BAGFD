@@ -1,13 +1,19 @@
 """Progress reported by get_latest_files — no network required."""
+import itertools
 import logging
 import zipfile
+from unittest.mock import MagicMock
 
 import pytest
 import requests
 
 import bagfd.client
+import bagfd.fetchers
 from bagfd import BlueArchiveGameFilesDownloader, ResourceUnavailableError
+from bagfd import yostar
+from bagfd.database import init_database, set_cached_japan_api_url
 from bagfd.enums import DownloadStage, VerifyMethod
+from bagfd.fetchers import fetch_japan_servers
 from bagfd.progress import ProgressReporter, Transfer
 
 from test_download_size import A, FILES, GLOBAL, JAPAN, Env
@@ -245,3 +251,154 @@ class TestEstimateCorrections:
         env.fetch("a.bundle", JAPAN)
         stages = env.stages()
         assert VERIFYING in stages[stages.index(DOWNLOADING):]
+
+
+# ---------------------------------------------------------------------------
+# Japan game info: the download that finds the catalog's address
+# ---------------------------------------------------------------------------
+
+INFO = DownloadStage.FETCHING_GAME_INFO
+ASSET = b"x" * 240
+BASE_CONFIG = {
+    "game_latest_version": "1.75.0",
+    "game_latest_file_path": "prod/Game-1.75.479435-game.zip",
+}
+
+
+def _reply(json_data=None, chunks=None, text=None):
+    response = MagicMock()
+    if json_data is not None:
+        response.json.return_value = json_data
+    if chunks is not None:
+        response.iter_content.side_effect = lambda chunk_size: chunks()
+    if text is not None:
+        response.text = text
+    return response
+
+
+def _slices(data, cut=False):
+    def chunks():
+        for start in range(0, len(data), 60):
+            if cut and start >= 180:
+                raise requests.ConnectionError("cut")
+            yield data[start:start + 60]
+    return chunks
+
+
+class _YostarSession:
+    """Fake launcher; also answers the XAPK fallback and the catalog API."""
+
+    def __init__(self, size="240", cut=False):
+        self.size, self.cut = size, cut
+        self.log = []  # URLs in order, with progress reports mixed in
+
+    def get(self, url, *args, **kwargs):
+        self.log.append(url)
+        if url.endswith("/api/launcher/game/config"):
+            return _reply({"code": 200, "data": BASE_CONFIG})
+        if "download/cdn" in url:
+            return _reply({"code": 200, "data": {"primary_cdn": "https://cdn/"}})
+        if "/api/launcher/game/config/json" in url:
+            return _reply({"code": 200, "data": {"url": "https://cdn/list.json"}})
+        if url == "https://cdn/list.json":
+            entry = {"path": "x/resources.assets"}
+            if self.size is not None:
+                entry["size"] = self.size
+            return _reply({"source": "pkg/", "file": [entry]})
+        if url == "https://cdn/pkg/x/resources.assets":
+            return _reply(chunks=_slices(ASSET, self.cut))
+        if url == yostar.PUREAPK_JAPAN_URL:
+            return _reply(text="1.75.1 XAPKJ..https://apk.example.com/game.xapk")
+        if url.startswith("https://apk.example.com/"):
+            return _reply(chunks=_slices(b"y" * 120))
+        if url == "https://api.example/info":
+            raise requests.ConnectionError("stop after the address")
+        raise AssertionError(f"unexpected GET {url}")
+
+
+@pytest.fixture
+def launcher(monkeypatch):
+    monkeypatch.setattr(
+        yostar, "_extract_game_main_from_file", lambda f: "https://api.example/info")
+    monkeypatch.setattr(
+        bagfd.fetchers, "_extract_japan_api_url",
+        lambda *a: "https://api.example/info")
+
+
+def _stepping_reporter(events):
+    return ProgressReporter(events.append, clock=itertools.count().__next__)
+
+
+def _info(events):
+    return [(e.bytes_done, e.bytes_total) for e in events if e.stage == INFO]
+
+
+@pytest.mark.parametrize("size, total", [
+    ("240", 240), ("100", 240), (None, None), ("abc", None), ("0", None),
+])
+def test_game_info_bytes_from_the_launcher(tmp_path, launcher, size, total):
+    events = []
+    yostar.resolve_japan_server_info_url(
+        _YostarSession(size), temp_dir=tmp_path,
+        progress=_stepping_reporter(events))
+    assert _info(events)[-1] == (240, total)
+    first_total = None if total is None else int(size)
+    assert _info(events)[0] == (0, first_total)
+    assert [done for done, _ in _info(events)] == sorted(d for d, _ in _info(events))
+
+
+def test_game_info_restarts_with_the_fallback(tmp_path, launcher):
+    events = []
+    yostar.resolve_japan_server_info_url(
+        _YostarSession(cut=True), temp_dir=tmp_path,
+        progress=_stepping_reporter(events))
+    numbers = _info(events)
+    assert (180, 240) in numbers
+    restart = numbers.index((0, None))
+    assert numbers[restart - 1] == (180, 240)
+    assert numbers[-1] == (120, None)
+
+
+@pytest.mark.parametrize("cached", [None, ("1.0.0", "https://old.example/info")],
+                         ids=["first-run", "version-changed"])
+def test_japan_fetch_reports_game_info_then_catalog(tmp_path, launcher, cached):
+    db = tmp_path / "catalog.db"
+    init_database(db)
+    if cached:
+        set_cached_japan_api_url(db, *cached)
+    session = _YostarSession()
+    events = []
+
+    def record(report):
+        events.append(report)
+        session.log.append(report.stage)
+
+    reporter = ProgressReporter(record, clock=itertools.count().__next__)
+    reporter.stage(CHECKING)
+    with pytest.raises(ResourceUnavailableError):
+        fetch_japan_servers(
+            session, db, requested_targets=["japan-android"],
+            temp_dir=tmp_path / "tmp", progress=reporter)
+    assert _info(events)[-1] == (240, 240)
+    before_catalog = session.log[:session.log.index("https://api.example/info")]
+    assert before_catalog[-1] == CHECKING
+    assert INFO in before_catalog
+
+
+@pytest.mark.parametrize("with_callback", [True, False])
+def test_client_hands_the_reporter_to_the_japan_fetch(
+    env, monkeypatch, with_callback,
+):
+    env.publish(JAPAN)
+    seen = []
+
+    def fake_fetch(*args, **kwargs):
+        seen.append(kwargs)
+        return {JAPAN: False}
+
+    monkeypatch.setattr(bagfd.client, "fetch_japan_servers", fake_fetch)
+    callback = env.events.append if with_callback else None
+    env.client.get_latest_files("a.bundle", JAPAN, on_progress=callback)
+    assert ("progress" in seen[0]) == with_callback
+    if with_callback:
+        assert isinstance(seen[0]["progress"], ProgressReporter)

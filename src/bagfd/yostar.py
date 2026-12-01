@@ -15,12 +15,15 @@ import re
 import struct
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import quote
 
 import requests
+
+from .progress import ProgressReporter
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,7 @@ def _default_temp_dir() -> Path:
 
 def _download_to_file(
     session: requests.Session, url: str, dest: IO[bytes], digest: Any = None,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> None:
     """Stream ``url`` into ``dest`` in chunks, optionally updating ``digest``."""
     with closing(session.get(url, stream=True)) as resp:
@@ -77,6 +81,16 @@ def _download_to_file(
             dest.write(chunk)
             if digest is not None:
                 digest.update(chunk)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
+
+
+def _positive_int(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def _find_in_file(f: IO[bytes], needle: bytes) -> int:
@@ -268,6 +282,7 @@ def _extract_game_main_from_file(f: IO[bytes]) -> str:
 
 def _japan_api_url_from_launcher(
     session: requests.Session, temp_dir: Path,
+    progress: ProgressReporter | None = None,
 ) -> tuple[str, str]:
     """Return (version, server_info_url) via YoStar launcher + resources.assets."""
     base = get_yostar_base_config(session)
@@ -292,7 +307,12 @@ def _japan_api_url_from_launcher(
 
     temp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile(dir=temp_dir) as asset:
-        _download_to_file(session, download_url, asset, digest)
+        on_bytes = None if progress is None else progress.info_transfer(
+            _positive_int(file_info.get("size")),
+        )
+        _download_to_file(session, download_url, asset, digest, on_bytes)
+        if progress is not None:
+            progress.finish_info()
         if digest is not None:
             actual = digest.hexdigest()
             if actual != expected_hash:
@@ -305,6 +325,7 @@ def _japan_api_url_from_launcher(
 
 def _japan_api_url_from_xapk(
     session: requests.Session, temp_dir: Path,
+    progress: ProgressReporter | None = None,
 ) -> tuple[str, str]:
     """Legacy fallback: PureAPK version + XAPK GameMainConfig extract."""
     from .fetchers import _extract_japan_api_url
@@ -326,13 +347,17 @@ def _japan_api_url_from_xapk(
     logger.info("Downloading Japan XAPK...")
     temp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile(dir=temp_dir) as xapk_file:
-        _download_to_file(session, download_url, xapk_file)
+        on_bytes = None if progress is None else progress.info_transfer(None)
+        _download_to_file(session, download_url, xapk_file, on_bytes=on_bytes)
+        if progress is not None:
+            progress.finish_info()
         api_url = _extract_japan_api_url(session, xapk_file, temp_dir)
     return version, api_url
 
 
 def resolve_japan_server_info_url(
     session: requests.Session, *, temp_dir: Path | None = None,
+    progress: ProgressReporter | None = None,
 ) -> tuple[str, str]:
     """Resolve (version, ServerInfoDataUrl), preferring launcher over XAPK.
 
@@ -340,8 +365,9 @@ def resolve_japan_server_info_url(
     ``tmp`` inside the default data directory), which should be disk-backed.
     """
     temp_dir = Path(temp_dir) if temp_dir is not None else _default_temp_dir()
+    extra = {} if progress is None else {"progress": progress}
     try:
-        return _japan_api_url_from_launcher(session, temp_dir)
+        return _japan_api_url_from_launcher(session, temp_dir, **extra)
     except Exception as exc:
         logger.warning("YoStar launcher path failed (%s); trying XAPK fallback", exc)
-        return _japan_api_url_from_xapk(session, temp_dir)
+        return _japan_api_url_from_xapk(session, temp_dir, **extra)

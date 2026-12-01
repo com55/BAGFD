@@ -20,7 +20,9 @@ from .database import (
     get_table_name, save_game_files, set_defer, catalog_matches_revision,
     get_cached_japan_api_url, set_cached_japan_api_url,
 )
+from .enums import DownloadStage
 from .models import ResourceUnavailableError
+from .progress import ProgressReporter
 from .targets import split_target
 
 logger = logging.getLogger(__name__)
@@ -470,7 +472,8 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
                        force: bool = False, check_interval=None,
                        defer_on_failure: timedelta = timedelta(minutes=10),
                        *, requested_targets=None,
-                       temp_dir: Path | None = None) -> Dict[str, bool]:
+                       temp_dir: Path | None = None,
+                       progress: ProgressReporter | None = None) -> Dict[str, bool]:
     """Fetch due requested Japan catalogs; defaults to Android and Windows.
 
     Each target's complete pack catalog is validated before its rows or version
@@ -491,6 +494,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
     if check_interval is None:
         check_interval = timedelta(hours=4)
 
+    extra = {} if progress is None else {"progress": progress}
     results = {target: False for target in targets}
     due_targets = []
     for target in targets:
@@ -520,7 +524,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
                 "(YoStar resources.assets, XAPK fallback)..."
             )
             current_version, resolved_api_url = resolve_japan_server_info_url(
-                session, temp_dir=temp_dir,
+                session, temp_dir=temp_dir, **extra,
             )
             if not isinstance(current_version, str) or not current_version:
                 raise ValueError("Japan server-info version is invalid")
@@ -552,7 +556,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
                     cached[0], current_version,
                 )
                 current_version, resolved_api_url = resolve_japan_server_info_url(
-                    session, temp_dir=temp_dir,
+                    session, temp_dir=temp_dir, **extra,
                 )
                 if not isinstance(current_version, str) or not current_version:
                     raise ValueError("Japan server-info version is invalid")
@@ -573,6 +577,9 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
         set_cached_japan_api_url(db_path, *cache_update)
 
     if bootstrap_error is None:
+        if progress is not None:
+            # What follows is the catalog again, not game info.
+            progress.stage(DownloadStage.CHECKING_CATALOG)
         try:
             addressable_resp = session.get(resolved_api_url)
             addressable_resp.raise_for_status()

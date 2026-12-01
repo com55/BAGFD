@@ -209,6 +209,7 @@ paths = client.get_latest_files(
 | `report.stage` | meaning |
 |---|---|
 | `checking_catalog` | checking, and if due downloading, the catalog |
+| `fetching_game_info` | Japan, now and then: downloading the file that holds the catalog's address; carries bytes, and the total can be unknown (`None`) |
 | `cleaning_cache` | pruning stale cache files (can hash them) |
 | `verifying` | hashing cached files or Japan packs |
 | `downloading` | downloading game files or packs; carries bytes |
