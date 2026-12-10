@@ -317,9 +317,21 @@ client.clean(platform=('japan-android', 'japan-windows'))
 
 Without `server`, bulk methods accept `all`, one legacy composite, or a list/tuple of legacy composites. Lists and tuples preserve first-seen order and remove duplicates; an empty list or tuple is a no-op. They cannot be combined with `server`, and `all` cannot appear inside a list or tuple. With `server`, use a single bare platform value. `server='all'` or `platform='all'` expands the supported matrix in its documented order. An unsupported selection such as Global Windows raises `ValueError` before catalog or cache actions.
 
+### `get_version` — catalog version
+
+`get_version(platform, server=...)` returns the game version of the stored catalog for one target, or `None` if no catalog has been stored yet. Like `get_revision`, it reads the stored value and does not fetch.
+
+```python
+client.update(server=Server.JAPAN, platform=Platform.ANDROID)
+version = client.get_version(Platform.ANDROID, server=Server.JAPAN)  # e.g. '1.75.479435'
+version = client.get_version('japan-android')  # composite form, no server
+```
+
+A same-version change such as a hotfix does not change the version; use `get_revision` to detect catalog changes.
+
 ### `get_revision` — detect catalog changes
 
-`get_revision(target)` returns `(hash, changed_at)` for one composite target, or `None` if no catalog has been stored yet. `hash` is a sha256 fingerprint of the stored catalog; save it when you read the catalog, and a different value on a later call means the catalog changed since. This also catches same-version changes such as hotfix bundles, which `version` alone does not show. The way `hash` is computed changed together with the catalog schema, so a saved hash from an earlier release differs once after upgrading even if the content did not change.
+`get_revision(platform, server=...)` takes a target in the same forms as `get_version` and returns `(hash, changed_at)`, or `None` if no catalog has been stored yet. `hash` is a sha256 fingerprint of the stored catalog; save it when you read the catalog, and a different value on a later call means the catalog changed since. This also catches same-version changes such as hotfix bundles, which `version` alone does not show. The way `hash` is computed changed together with the catalog schema, so a saved hash from an earlier release differs once after upgrading even if the content did not change.
 
 ```python
 rev = client.get_revision('global-ios')

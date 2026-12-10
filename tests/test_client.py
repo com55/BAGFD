@@ -32,6 +32,42 @@ from bagfd.filter import FileFilter
 
 
 # ---------------------------------------------------------------------------
+# get_version
+# ---------------------------------------------------------------------------
+
+class TestGetVersion:
+    def test_stored_version_until_clean(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        assert client.get_version("global-ios") is None
+        update_version(client.db_path, "global-ios", "1.2.3")
+        assert client.get_version("global-ios") == "1.2.3"
+        assert client.get_version("global-android") is None
+        assert client.get_version(Platform.IOS, server=Server.GLOBAL) == "1.2.3"
+        assert client.get_version(Platform.GLOBAL_ANDROID) is None
+        client.clean(server=Server.GLOBAL, platform=Platform.IOS)
+        assert client.get_version("global-ios") is None
+
+    def test_get_revision_accepts_the_same_forms(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        save_game_files(client.db_path, get_table_name("global-ios"), [])
+        rev = client.get_revision("global-ios")
+        assert rev is not None
+        assert client.get_revision(Platform.IOS, server=Server.GLOBAL) == rev
+        assert client.get_revision(Platform.GLOBAL_ANDROID) is None
+        with pytest.raises(ValueError):
+            client.get_revision(Platform.IOS)
+
+    def test_unsupported_target(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        with pytest.raises(ValueError):
+            client.get_version("global-windows")
+        with pytest.raises(ValueError):
+            client.get_version(Platform.WINDOWS, server=Server.GLOBAL)
+        with pytest.raises(ValueError):
+            client.get_version(Platform.IOS)
+
+
+# ---------------------------------------------------------------------------
 # Constructor / data_dir resolution
 # ---------------------------------------------------------------------------
 

@@ -52,6 +52,7 @@ from .database import (
     get_file_hashes,
     get_game_files_by_path,
     get_revision,
+    get_stored_version,
     get_table_name,
     init_database,
     prune_stale_cache,
@@ -685,17 +686,49 @@ class BlueArchiveGameFilesDownloader:
             if self._fetch_platform(p, force):
                 self._prune_stale_cache(p, cache_dir)
 
-    def get_revision(self, target: str) -> tuple[str, datetime] | None:
-        """Return the stored catalog revision of ``target``.
+    def get_revision(
+        self,
+        platform: Platform | str,
+        *,
+        server: Server | str | None = None,
+    ) -> tuple[str, datetime] | None:
+        """Return the stored catalog revision of one target.
 
         Save the returned ``hash`` when you read the catalog; if a later call
         returns a different ``hash``, the catalog has changed since. ``changed_at``
         is when this client's database last saw the content change.
 
+        Args:
+            platform: A composite target such as ``"global-ios"``, or a device
+                platform with ``server``.
+            server: Server of a bare device ``platform``.
+
         Returns:
             ``(hash, changed_at)``, or None if no catalog has been stored yet.
         """
-        return get_revision(self.db_path, self._validate_composite_target(target))
+        return get_revision(self.db_path, self._single_target(platform, server))
+
+    def get_version(
+        self,
+        platform: Platform | str,
+        *,
+        server: Server | str | None = None,
+    ) -> str | None:
+        """Return the stored catalog version of one target.
+
+        This reads the local database and does not fetch. A same-version change
+        such as a hotfix keeps the version; use :meth:`get_revision` to detect it.
+
+        Args:
+            platform: A composite target such as ``"global-ios"``, or a device
+                platform with ``server``.
+            server: Server of a bare device ``platform``.
+
+        Returns:
+            The game version of the stored catalog, or None if no catalog has
+            been stored yet.
+        """
+        return get_stored_version(self.db_path, self._single_target(platform, server))
 
     def clean(
         self,
@@ -736,6 +769,16 @@ class BlueArchiveGameFilesDownloader:
         """Validate a composite key such as ``global-ios`` (e.g. ``FileInfo.platform``)."""
         server, platform = split_target(target)
         return normalize_target(platform.value, server=server.value)
+
+    def _single_target(
+        self,
+        platform: Platform | str,
+        server: Server | str | None,
+    ) -> str:
+        """Composite key from either a composite target or a server/platform pair."""
+        if server is None:
+            return self._validate_composite_target(platform)
+        return self._validate_platform(platform, server=server)
 
     def _records_target(self, files: list[FileInfo]) -> str:
         """The single target of a non-empty list of records."""
