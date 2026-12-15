@@ -108,6 +108,12 @@ Pattern-based methods (`query`, `get_latest_files`, and `download`) require a co
 
 ### `query` — metadata only
 
+By default `query()` refreshes the catalog when the last check is more than
+four hours old. Pass `refresh=False` to search only the stored local database:
+no network, no `_ensure_fresh()`, and no change to `last_check` or other stored
+state. Use that when a separate process keeps the catalog current (for example
+a browser build that ships `catalog.db` into Pyodide).
+
 ```python
 files = client.query(
     'azusa_swimsuit_spr', server=Server.GLOBAL, platform=Platform.IOS
@@ -118,6 +124,12 @@ files = client.query('ch0230', platform=Platform.GLOBAL_ANDROID)
 files = client.query(
     'azusa_swimsuit_spr', server=Server.JAPAN, platform=Platform.IOS,
     update_background=True,
+)
+
+# Offline: read the shipped catalog only (no game-server check)
+files = client.query(
+    'azusa_swimsuit_spr', server=Server.GLOBAL, platform=Platform.IOS,
+    refresh=False,
 )
 ```
 

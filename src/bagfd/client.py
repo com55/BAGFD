@@ -209,12 +209,15 @@ class BlueArchiveGameFilesDownloader:
         *,
         server: Server | str | None = None,
         match_case: bool = False,
+        refresh: bool = True,
     ) -> list[FileInfo]:
         """Search the catalog for files matching ``pattern`` on one target.
 
         Several patterns can be searched in one call, which reads the catalog
-        once instead of once per pattern. Refreshes the catalog if stale, then returns metadata only — nothing is
-        downloaded.
+        once instead of once per pattern. By default refreshes the catalog if
+        stale, then returns metadata only — nothing is downloaded. Pass
+        ``refresh=False`` to read only the stored catalog with no network
+        check and no change to stored state such as ``last_check``.
 
         Args:
             pattern: A filename pattern, a list of patterns, or a list of
@@ -232,7 +235,12 @@ class BlueArchiveGameFilesDownloader:
                 runs against whatever is currently in the catalog — possibly
                 stale, or empty if this target has never been fetched. At
                 most one background refresh runs per target at a time;
-                redundant calls while one is in flight are skipped.
+                redundant calls while one is in flight are skipped. Ignored
+                when ``refresh`` is False.
+            refresh: If True (default), refresh the catalog when a check is
+                due before searching. If False, use only the local database:
+                no ``_ensure_fresh()``, no network, and no update to
+                ``last_check`` or other stored state.
 
         Returns:
             One flat list with a `FileInfo` per matching bundle file, in catalog
@@ -252,7 +260,8 @@ class BlueArchiveGameFilesDownloader:
             return []
         filters = self._query_filters(pattern, filter_method, match_case)
         platform = self._validate_platform(platform, server=server)
-        self._ensure_fresh(platform, background=update_background)
+        if refresh:
+            self._ensure_fresh(platform, background=update_background)
         return self._query_platform(filters, platform)
 
     def get_latest_files(
