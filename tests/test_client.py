@@ -814,6 +814,97 @@ class TestQueryUpdateBackground:
 
 
 # ---------------------------------------------------------------------------
+# query() — refresh
+# ---------------------------------------------------------------------------
+
+def _read_last_check(db_path, platform: str) -> str | None:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT last_check FROM target_versions WHERE platform = ?",
+            (platform,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else row[0]
+
+
+def _set_last_check(db_path, platform: str, when: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE target_versions SET last_check = ? WHERE platform = ?",
+            (when, platform),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestQueryRefresh:
+    def test_refresh_false_uses_local_db_without_network_or_state_change(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        _seed_global(client.db_path)
+        _seed_versions(client.db_path)
+        stale = "2000-01-01T00:00:00"
+        _set_last_check(client.db_path, "global-android", stale)
+        version_before = get_stored_version(client.db_path, "global-android")
+
+        with (
+            patch("bagfd.client.fetch_global") as fetch,
+            patch.object(client, "_ensure_fresh") as ensure,
+        ):
+            results = client.query(
+                "ch0230", platform="global-android", refresh=False,
+            )
+
+        assert [r.name for r in results] == ["ch0230_foo.bundle"]
+        ensure.assert_not_called()
+        fetch.assert_not_called()
+        assert _read_last_check(client.db_path, "global-android") == stale
+        assert get_stored_version(client.db_path, "global-android") == version_before
+
+    def test_refresh_false_ignores_update_background(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        _seed_global(client.db_path)
+        _seed_versions(client.db_path)
+
+        with (
+            patch.object(client, "_ensure_fresh") as ensure,
+            patch.object(client, "_ensure_fresh_background") as background,
+        ):
+            results = client.query(
+                "ch0230",
+                platform="global-android",
+                update_background=True,
+                refresh=False,
+            )
+
+        assert len(results) == 1
+        ensure.assert_not_called()
+        background.assert_not_called()
+
+    def test_default_refresh_still_checks_when_due(self, tmp_path):
+        client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+        _seed_global(client.db_path)
+        _seed_versions(client.db_path)
+        _set_last_check(client.db_path, "global-android", "2000-01-01T00:00:00")
+        calls = []
+
+        def fake_fetch(session, db_path, force=False, check_interval=None, *, target):
+            calls.append(target)
+            update_version(db_path, target, "1.0.0")
+            return False
+
+        with patch("bagfd.client.fetch_global", side_effect=fake_fetch):
+            results = client.query("ch0230", platform="global-android")
+
+        assert [r.name for r in results] == ["ch0230_foo.bundle"]
+        assert calls == ["global-android"]
+        assert _read_last_check(client.db_path, "global-android") != "2000-01-01T00:00:00"
+
+
+# ---------------------------------------------------------------------------
 # download() — guard
 # ---------------------------------------------------------------------------
 
