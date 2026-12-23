@@ -449,7 +449,7 @@ class BlueArchiveGameFilesDownloader:
             raise ResourceUnavailableError(
                 f"None of the {expected} current game file(s) for {target} could be "
                 f"retrieved — could not connect to the game server; try again later",
-                maintenance_until=self._japan_maintenance_end(),
+                maintenance_until=self.get_maintenance_end(Server.JAPAN),
             )
         if len(delivered) < expected:
             logger.warning(
@@ -868,8 +868,22 @@ class BlueArchiveGameFilesDownloader:
             if not _is_cached(dest, size, verify)
         }
 
-    def _japan_maintenance_end(self) -> datetime | None:
-        """Announced end if the Japan server is under maintenance right now."""
+    def get_maintenance_end(self, server: Server | str) -> datetime | None:
+        """When the maintenance that ``server`` is under right now ends (UTC).
+
+        Asks the game on every call, so use it after something failed:
+        `get_latest_files` only raises when it got none of the files, and that
+        error already carries the answer as ``maintenance_until``.
+
+        Returns:
+            The announced end, or None if there is no maintenance or it can't be
+            confirmed. Always None for Global, which has no known announcement.
+
+        Raises:
+            ValueError: If ``server`` is not a server.
+        """
+        if Server(server) is not Server.JAPAN:
+            return None
         cached = get_cached_japan_api_url(self.db_path)
         return japan_maintenance_end(self.session, server_info_url=cached[1] if cached else None)
 

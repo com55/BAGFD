@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from bagfd import ResourceUnavailableError, fetchers, yostar
+from bagfd import BlueArchiveGameFilesDownloader, ResourceUnavailableError, fetchers, yostar
 from bagfd.database import get_stored_version, init_database, set_cached_japan_api_url, update_version
 from bagfd.maintenance import MAX_DEFER, defer_after_failure, japan_maintenance_end
 
@@ -146,3 +146,15 @@ def test_the_message_uses_the_machines_own_time(monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_the_client_answers_for_japan_and_has_no_source_for_global(tmp_path):
+    client = BlueArchiveGameFilesDownloader(data_dir=tmp_path)
+    client.session = Session({INFO_URL: Response(SERVER_INFO), NOTICE_URL: notice(-HOUR, HOUR)})
+    assert client.get_maintenance_end("japan") is None  # no server info known yet
+    set_cached_japan_api_url(client.db_path, "1.0", INFO_URL)
+    assert client.get_maintenance_end("japan") > datetime.now(timezone.utc)
+    asked = len(client.session.asked)
+    assert client.get_maintenance_end("global") is None and len(client.session.asked) == asked
+    with pytest.raises(ValueError):
+        client.get_maintenance_end("korea")
