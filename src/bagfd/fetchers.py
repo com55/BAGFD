@@ -21,6 +21,7 @@ from .database import (
     get_cached_japan_api_url, set_cached_japan_api_url,
 )
 from .enums import DownloadStage
+from .maintenance import defer_after_failure, japan_maintenance_end
 from .models import ResourceUnavailableError
 from .progress import ProgressReporter
 from .targets import split_target
@@ -477,7 +478,8 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
     """Fetch due requested Japan catalogs; defaults to Android and Windows.
 
     Each target's complete pack catalog is validated before its rows or version
-    are updated. Cached failures are deferred independently; first-fetch
+    are updated. Cached failures are deferred independently (until the
+    announced end of a maintenance, but at most an hour); first-fetch
     failures raise :class:`ResourceUnavailableError` after other targets finish.
 
     ``temp_dir`` is the disk-backed directory for bootstrap downloads (default:
@@ -603,6 +605,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
         return results
 
     failed_first_fetches = []
+    asked, maintenance_end = False, None
     for target in due_targets:
         patch_pack = _JAPAN_PATCH_PACKS[target]
         bundle_url = f"{catalog_root}/{patch_pack}/BundlePackingInfo.json"
@@ -613,14 +616,18 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
             bundle_data = bundle_resp.json()
             files_to_save = _japan_pack_rows(bundle_data, catalog_root, patch_pack)
         except _CATALOG_FETCH_ERRORS as exc:
+            if not asked:
+                asked, maintenance_end = True, japan_maintenance_end(session, server_info=addressable)
+            wait = defer_after_failure(maintenance_end, defer_on_failure)
             logger.warning(
                 "Japan catalog fetch failed for %s (%s); keeping its cached "
-                "catalog and deferring re-check", target, exc,
+                "catalog and checking again in %d min%s", target, exc, wait.total_seconds() // 60,
+                f" (maintenance until {maintenance_end.astimezone():%Y-%m-%d %H:%M %Z})" if maintenance_end else "",
             )
             if stored_versions[target] is None:
                 failed_first_fetches.append((target, exc))
             else:
-                set_defer(db_path, target, datetime.now() + defer_on_failure)
+                set_defer(db_path, target, datetime.now() + wait)
             results[target] = False
             continue
 
@@ -638,6 +645,7 @@ def fetch_japan_servers(session: requests.Session, db_path: Path,
     if failed_first_fetches:
         target, exc = failed_first_fetches[0]
         raise ResourceUnavailableError(
-            "Could not fetch first Japan catalog for " + target
+            "Could not fetch first Japan catalog for " + target,
+            maintenance_until=maintenance_end,
         ) from exc
     return results

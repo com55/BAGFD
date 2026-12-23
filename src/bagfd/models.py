@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from .enums import DownloadStage, Platform, Server
@@ -33,7 +34,28 @@ class ResourceUnavailableError(Exception):
     fetch the bytes. This may be a maintenance window during a version update,
     or the game changing its endpoint / access method. Retry; if it keeps
     failing, the access path may need updating.
+
+    Attributes:
+        maintenance_until: Announced end (UTC) when the game itself
+            says it is under maintenance right now. None if that isn't
+            confirmed, which doesn't rule maintenance out. Japan only so far.
     """
+
+    def __init__(self, message: str, *, maintenance_until: datetime | None = None):
+        self.maintenance_until = maintenance_until
+        if maintenance_until is not None:
+            message += f" (the game is under maintenance until {maintenance_until.astimezone():%Y-%m-%d %H:%M %Z})"
+        super().__init__(message)
+
+    def __reduce__(self):
+        # Rebuild from the finished message, so a copy doesn't add the note twice.
+        return _restore_unavailable, (str(self), self.maintenance_until)
+
+
+def _restore_unavailable(message: str, maintenance_until: datetime | None) -> ResourceUnavailableError:
+    error = ResourceUnavailableError(message)
+    error.maintenance_until = maintenance_until
+    return error
 
 
 @dataclass(frozen=True)

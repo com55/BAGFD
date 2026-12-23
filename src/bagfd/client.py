@@ -49,6 +49,7 @@ import requests
 from .database import (
     clear_cache_for_platform,
     clear_platform_db,
+    get_cached_japan_api_url,
     get_file_hashes,
     get_game_files_by_path,
     get_revision,
@@ -68,6 +69,7 @@ from .downloader import (
 from .enums import DownloadStage, FilterMethod, Platform, Server, VerifyMethod
 from .fetchers import fetch_global, fetch_japan_servers
 from .filter import FileFilter
+from .maintenance import japan_maintenance_end
 from .progress import ProgressReporter
 from .search import FileLimit, find_japan_names, search_catalog
 from .models import (
@@ -446,7 +448,8 @@ class BlueArchiveGameFilesDownloader:
         if expected and not delivered:
             raise ResourceUnavailableError(
                 f"None of the {expected} current game file(s) for {target} could be "
-                f"retrieved — could not connect to the game server; try again later"
+                f"retrieved — could not connect to the game server; try again later",
+                maintenance_until=self._japan_maintenance_end(),
             )
         if len(delivered) < expected:
             logger.warning(
@@ -864,6 +867,11 @@ class BlueArchiveGameFilesDownloader:
             dest: size for dest, size in wanted
             if not _is_cached(dest, size, verify)
         }
+
+    def _japan_maintenance_end(self) -> datetime | None:
+        """Announced end if the Japan server is under maintenance right now."""
+        cached = get_cached_japan_api_url(self.db_path)
+        return japan_maintenance_end(self.session, server_info_url=cached[1] if cached else None)
 
     def _resolve_platforms(
         self,
